@@ -1,146 +1,155 @@
-# auto-sub-translate (mpv)
+# auto-sub-translate
 
 > [!CAUTION]
-> **Privacy warning:** When triggered in a mode that includes speech (the default), this script extracts and **uploads the entire selected audio track of whatever you are playing** (including local files) to **[OpenRouter](https://openrouter.ai)** and its upstream transcription/translation model providers. On-screen text is read on your Mac: no pictures are uploaded, but the recognized text is, for translation. Do not use it on private, confidential, or sensitive media, and check your OpenRouter privacy and data-retention settings before use.
+> **Privacy:** In modes that include speech (the default), this script extracts the entire selected audio track (including local files) and uploads it to [OpenRouter](https://openrouter.ai) and its upstream model providers. On-screen text is read locally on macOS; no video frames are uploaded, only the recognized text is sent for translation. Don't use this on sensitive or private media, and check your OpenRouter retention settings first.
 
-Generates subtitles for whatever mpv is playing:
+![The uosc menu showing subtitle modes and the steps a job will run before starting](screenshot.jpeg)
 
-1. extracts the selected audio track with ffmpeg (mono Opus),
-2. transcribes it with **MAI-Transcribe 2.5** via OpenRouter, using word timestamps and speaker labels,
-3. builds subtitle cues locally from the word timings, as an `.ass` file with a **pastel colour per speaker**,
-4. translates the whole transcript in one streamed, schema-constrained LLM request (default **Gemini 4 Hydrogen**). The model only sees and returns `{id, text}`, so it can't touch the timing.
+An mpv script that transcribes and translates whatever you're playing into styled `.ass` subtitles, using OpenRouter for transcription and translation. On macOS it can also read burned-in captions, titles, and signs directly from the video.
 
-On macOS it can also translate text in the picture; see [On-screen text](#on-screen-text-macos).
+## How it works
 
-Results are cached per file, audio track and target language, so loading them again is instant and free. A compact panel shows live progress while a job runs.
+1. Extracts the currently selected audio track with `ffmpeg` as mono Opus.
+2. Transcribes it through OpenRouter (default: `microsoft/mai-transcribe-2.5`) with word-level timestamps and speaker labels.
+3. Builds subtitle cues locally from those word timings, giving each speaker a distinct pastel color.
+4. Sends the cues to an LLM (default: `google/gemini-4-hydrogen`) in a single streamed request for most videos, or in batches for very long ones. It only returns `{id, text}` plus a small glossary for consistent names, so timing is never rewritten by the model.
+
+The finished translation is loaded as the primary subtitle track, and the original-language transcript is added as a secondary track. A small overlay shows progress while it runs.
+
+Everything is cached by file content, track, and target language, so replaying something you already processed is instant and free.
+
+## Features
+
+- **Speaker colors:** Diarization labels each speaker and assigns them a pastel color; lines without a speaker fall back to your `sub-color`.
+- **On-screen text (macOS):** Uses Apple's Vision framework locally via a small Swift helper to read burned-in captions, titles, and signs before translating them.
+- **Online video support:** Works with YouTube and other yt-dlp sites, reusing the track metadata mpv already fetched.
+- **Matches your mpv style:** Reads your `sub-font`, `sub-font-size`, outline, shadow, margins, and border settings so the subtitles fit in with the rest of your config.
+- **Interactive uosc menu:** Shows what's already cached for the current file and lets you preview what will be uploaded, translated, or replaced before spending money.
+- **Optional auto mode:** Set `auto=yes` in the config to run automatically when a file loads (can skip short clips and files that already have subtitles in your target language).
+- **Exportable:** Save cached subtitles next to a local video as `<video>.<lang>.ass`, or enable `save_next_to_file=yes`.
 
 ## Install
 
-Requirements: mpv ≥ 0.38 (tested on 0.42), `ffmpeg` with libopus, `curl` (≥ 8.3 preferred), and an [OpenRouter](https://openrouter.ai) API key. For YouTube and other online videos, `yt-dlp` too (the same one mpv uses to play them). For on-screen text, macOS with Apple's command line tools (`xcode-select --install`).
+You'll need:
+- mpv >= 0.38 (tested on 0.42)
+- `ffmpeg` built with libopus
+- `curl` (>= 8.3 recommended)
+- An [OpenRouter](https://openrouter.ai) API key
+- `yt-dlp` if you want to use it on YouTube and other online videos
+- macOS with Xcode command line tools (`xcode-select --install`) for on-screen text
 
-`ffmpeg`, `curl` and `yt-dlp` are run from mpv's `PATH`. To use a specific binary instead, set `ffmpeg_path`, `curl_path` or `ytdl_path` in the script options.
+Link the script into your mpv config directory and optionally copy the example options file:
 
 ```sh
 ln -s "$PWD/scripts/auto-sub-translate" ~/.config/mpv/scripts/auto-sub-translate
 cp script-opts/auto_sub_translate.conf ~/.config/mpv/script-opts/   # optional
 ```
 
-Provide the key either as `OPENROUTER_API_KEY` in mpv's environment, or in a file referenced by `api_key_file=` (e.g. `~~/openrouter.key`). On macOS, mpv started from the Dock doesn't see your shell environment, so a key file is the reliable option there.
+Set your API key via the `OPENROUTER_API_KEY` environment variable, or put it in a file and point `api_key_file=` at it (mpv paths like `~~/openrouter.key` work). On macOS, mpv launched from the Dock won't inherit your shell environment, so `api_key_file` is usually easier.
 
-## Commands
+`ffmpeg`, `curl`, and `yt-dlp` are looked up on `PATH` unless you override `ffmpeg_path`, `curl_path`, or `ytdl_path`.
 
-Nothing is bound by default. Add to `input.conf`:
+## Usage
+
+No keybindings are set by default. Add whichever ones you want to `input.conf`:
 
 ```
 ctrl+t       script-binding auto_sub_translate/generate
 ctrl+T       script-binding auto_sub_translate/regenerate
 ctrl+alt+t   script-binding auto_sub_translate/cancel
 #            script-binding auto_sub_translate/toggle-progress
+#            script-binding auto_sub_translate/menu
 #            script-binding auto_sub_translate/generate-text
 #            script-binding auto_sub_translate/generate-speech-signs
 #            script-binding auto_sub_translate/generate-speech-text
-alt+j        script-message-to auto_sub_translate generate ja   # one-off target language
+alt+j        script-message-to auto_sub_translate generate ja   # one-off language
 ```
 
-- **generate**: loads cached subtitles for this file + audio track + target language, if present. If only the transcript is cached (e.g. a new target language), it runs just the translation. Otherwise it runs the full pipeline. Pressing it again while a job runs re-shows the panel.
-- **regenerate**: cancels any running job and re-runs everything from scratch, overwriting the cache for that target. Our previously added tracks are replaced, not duplicated.
-- **cancel**: stops the running job. Stages that already finished stay cached; nothing partial is written.
-- `script-message-to auto_sub_translate save [lang] [overwrite]`: saves the cached subtitles next to a local video as `<video>.<lang>.ass`. A different file with that name is only replaced with `overwrite`.
-- `script-message-to auto_sub_translate rebuild-ass [lang]`: re-renders cached subtitles with the current style options, without any API calls.
+- **generate** loads cached subtitles if they exist. If only the transcript or OCR data is cached (for example, when switching target languages), it just runs translation. Otherwise it runs the full pipeline. Pressing it while a job is running brings the progress panel back up.
+- **regenerate** cancels any active job for that file and re-runs its stages from scratch, replacing the cached result.
+- **cancel** stops the current job. Anything that already finished stays cached.
 
-The translation is added and selected as the primary subtitle. The original-language transcript is added too, but not selected.
+To pick which spoken language gets transcribed, select that audio track before running.
 
-Choose the language you want transcribed by selecting that audio track before generating.
+There are also a few script messages you can bind or call directly:
 
-`generate`, `regenerate` and `rebuild-ass` take a mode after the language, and `save` takes it last: `generate en text`, `save en overwrite text`. Use `""` for a default language: `generate "" text`.
+```
+script-message-to auto_sub_translate generate [lang] [mode]
+script-message-to auto_sub_translate regenerate [lang] [mode]
+script-message-to auto_sub_translate rebuild-ass [lang] [mode]
+script-message-to auto_sub_translate save [lang] [overwrite] [mode]
+```
 
-## On-screen text (macOS)
+Use `""` to keep the default target language, e.g. `generate "" text`. `rebuild-ass` re-renders cached subtitles after style changes without calling any API. `save` writes `<video>.<lang>.ass` next to a local file (it won't replace an existing different file unless you pass `overwrite`).
 
-The mode decides what gets translated. Set the default with `mode=`, or pass it to a command:
+### uosc menu
 
-- **speech** (default): the audio track.
-- **text**: all text in the picture: burned-in captions, titles and signs. The audio isn't used or uploaded.
-- **speech+signs**: the audio track plus signs. Burned-in captions are left out, for videos where they repeat the speech.
-- **speech+text**: everything: speech, captions and signs. Speech moves above a caption shown at the same time.
-
-Text is read by Apple's Vision framework through a small Swift helper (`helper/vision-ocr.swift`), built on first use. The first run also takes about a minute longer while macOS prepares its recognition models. After that, an 11-minute 1080p video took about 50 seconds on an M4 Max.
-
-Steady text centred near the bottom counts as a caption. Its translation goes above it, or over it with `ocr_caption_position=cover`. Anything else is a sign, translated next to the original. Text that is brief, tiny or on screen for much of the video (logos) is ignored, and the translator leaves out names, noise and text already in the target language.
-
-Captions in other places (e.g. at the top) are treated as signs, so in `speech+signs` mode they're translated too.
-
-### What gets reused
-
-The transcript and the on-screen text are cached separately, so audio is uploaded once and the video is read once, whichever modes you use.
-
-One translation is kept per file, audio track and target language. Everything in it is translated together, to give the model the most context:
-
-- If it already contains what a mode needs, those lines are extracted from it, for free. E.g. `speech` after `speech+text`.
-- Otherwise, what's saved and what's requested are translated together, and the result replaces it. E.g. `speech` after `text` translates speech, captions and signs, but shows only the speech.
-
-`regenerate` redoes the transcript and/or on-screen text of its mode, then translates everything that was saved again. If a job fails or is cancelled, what was saved before is kept.
-
-## uosc menu
-
-With [uosc](https://github.com/tomasklaen/uosc) installed, `script-binding auto_sub_translate/menu` opens a menu for the default `target_lang`. It says what is saved for this file and lists the modes. Modes marked "free" load right away. Modes marked "paid…" open a list of what will be uploaded, translated and replaced, and only begin when you choose Start. For a control bar button that opens it (highlighted while a job runs), add this to `controls=` in `uosc.conf`:
+If you use [uosc](https://github.com/tomasklaen/uosc), bind `script-binding auto_sub_translate/menu` or add a button to `controls=` in `uosc.conf`:
 
 ```
 <has_audio>button:auto_sub_translate
 ```
 
-## YouTube and other online videos
+Modes marked **free** load straight from cache. Modes marked **paid…** open a confirmation screen listing each step before anything starts.
 
-For videos mpv plays through yt-dlp, the audio is fetched with yt-dlp, which adds a "download" row to the progress panel:
+## Modes and on-screen text (macOS)
 
-- The script uses the yt-dlp info mpv already looked up (`--load-info-json`), so the video isn't looked up again. If its stream links have expired (after a few hours, e.g. a long-paused video), it retries once with a fresh lookup.
-- It downloads the format of the audio track you have selected. The format id is the number at the start of the track title, e.g. "251 - audio only", so selecting a dubbed track transcribes that language.
-- mpv's `ytdl-raw-options` (cookies, proxy, …) are passed to yt-dlp as well.
-- The cache is keyed by the video's id, so different links to the same video (`youtu.be/…`, `watch?v=…&t=90`, playlist entries) share one cache entry.
-- On-screen text needs the video too, so it is downloaded as well (up to 1080p).
+Pick a default with `mode=` or pass one to a command:
+
+- **speech** (default): Transcribe and translate the audio track.
+- **text**: Read and translate all on-screen text (burned-in captions, titles, signs). Audio isn't touched or uploaded.
+- **speech+signs**: Audio plus signs, skipping bottom-center captions that usually just repeat what's being said.
+- **speech+text**: Everything. Speech moves above a caption when both appear at the same time.
+
+The Swift helper (`scripts/auto-sub-translate/helper/vision-ocr.swift`) compiles on first use. The very first run takes an extra minute or so while macOS prepares its recognition models; after that, an 11-minute 1080p video took around 50 seconds on an M4 Max.
+
+Text that stays steady near the bottom center is treated as a caption and placed above the original (or over it with `ocr_caption_position=cover`). Other text is treated as a sign and placed next to it. Brief flashes, tiny text, and persistent logos are filtered out, and the translator skips noise, names, and text already in your target language.
+
+Because captions in unusual positions (like the top of the frame) are classified as signs, `speech+signs` will translate those too.
+
+### Caching and reuse
+
+Transcripts and OCR output are cached separately, so audio is uploaded once and video text is read once regardless of which modes you switch between.
+
+Only one combined translation is kept per file, audio track, and target language:
+- If it already covers what you ask for (e.g. running `speech` after `speech+text`), those lines are pulled out for free.
+- Otherwise, existing saved text and the new text are translated together so the model has full context, and that replaces the stored translation.
+
+If a job fails or gets canceled, the previous translation stays intact.
+
+## Online videos
+
+For streams mpv opens via `yt-dlp`:
+- Reuses mpv's existing yt-dlp metadata (`--load-info-json`), retrying once with a fresh lookup if the stream URLs have expired.
+- Downloads the exact audio format ID you currently have selected (so picking a dubbed track transcribes that language).
+- Passes through mpv's `ytdl-raw-options` (cookies, proxies, etc.).
+- Caches by video ID, so different URLs for the same video share one entry.
+- Downloads the video (up to 1080p) when using an on-screen text mode.
 - Live streams aren't supported.
 
-Plain media URLs (a direct link to a video file) are read by ffmpeg directly.
+Direct links to plain video files are read straight by `ffmpeg`.
 
-## Style
+## Style and cache
 
-The subtitles use your mpv text-subtitle settings: `sub-font`, `sub-font-size`, `sub-bold`/`sub-italic`, `sub-outline-size`/`sub-outline-color`, `sub-shadow-offset`, `sub-back-color`, `sub-border-style`, `sub-spacing`, `sub-blur` and `sub-margin-y`. Each speaker gets a pastel text colour; lines without a speaker use `sub-color`. Long lines are wrapped by libass, the same way mpv wraps its own text subtitles.
+Subtitle styling mirrors mpv's `sub-*` options automatically, and cached `.ass` files are re-rendered on load whenever those options change. Use `ass_font`, `ass_font_size`, `ass_outline`, or `ass_bold` if you want separate overrides, or tweak `speaker_colors`, `pastel_lightness`, `pastel_saturation`, and `hue_offset`.
 
-The `ass_*` options override individual settings. If the style changes, cached subtitles are re-rendered automatically the next time they're loaded, with no API calls.
+See `script-opts/auto_sub_translate.conf` for all available options, including model choices, reasoning effort, OCR tuning (`ocr_langs`, `ocr_fps`, `ocr_size`, `ocr_processes`), `keyterms`, and progress panel layout.
 
-One difference: an `.ass` subtitle scales with the video's height, while mpv's text subtitles scale with the window's. They look identical when the window fits the video, but in fullscreen with letterboxing (e.g. a 2.39:1 film on a 16:9 screen), ours are proportionally smaller.
+Cache lives in `~~cache/auto-sub-translate/` (`~/Library/Caches/io.mpv` on macOS, `~/.cache/mpv` on Linux). Local files are hashed by file size plus their first and last 64 KiB, so renaming or moving a file keeps its cache.
 
-## Cache
+## Limitations
 
-`~~cache/auto-sub-translate/` (mpv's cache dir: `~/Library/Caches/io.mpv` on macOS, `~/.cache/mpv` on Linux):
+- If the detected spoken language already matches `target_lang`, no translation runs and the transcript is loaded directly. Because transcription reports one language per file, brief foreign-language scenes won't be translated.
+- `.ass` subtitles scale with video height instead of window height. On letterboxed fullscreen playback (like 2.39:1 on a 16:9 display), they'll look smaller than mpv's built-in text subtitles.
+- `sub-ass-override=force` overrides our styles and drops the per-speaker colors.
+- Very long audio tracks (~1 h 40 m+ at the default 32 kbps) are split into upload chunks, and speaker numbering resets at each chunk boundary, so colors can shift there.
 
-```
-<key>/meta.json
-<key>/speech-*/transcript.json     raw word-level transcript
-<key>/ocr-*/ocr.jsonl              raw on-screen text
-<key>/translation-*/<lang>.json    the translation (what it contains, texts, glossary, cost)
-<key>/*/source.ass, tr.<lang>.ass  subtitle files per mode, rebuilt from the above when loaded
-bin/                               the compiled text recognition helper
-```
+## Tests
 
-- `<key>` for a local file is a hash of its size plus its first and last 64 KiB, so renaming or moving the file keeps its cache.
-- For a yt-dlp video, `<key>` is `yt-<site>-<video id>`. Other URLs are keyed by the URL.
-- `speech-*` identifies the audio track: `speech-a<track>-<lang>` for files, `speech-yt-<lang>` for yt-dlp videos. `ocr-*` identifies the video track the same way.
-
-## Notes and limitations
-
-- If the detected spoken language equals the target, there's no translation; the transcript is used as is. MAI reports one language per file, so occasional foreign-language scenes in, say, an English film aren't translated.
-- `sub-ass-override=force` replaces our styles with your sub-* settings, which loses the speaker colours (the rest of the style already matches).
-- Speaker numbers restart at the start of each upload chunk (only films over ~1 h 40 m at 32 kbps are split), so a speaker's colour can change at a chunk boundary.
-
-## Development
-
-Pure modules (`modes`, `menu`, `segment`, `ass`, `translate`, `sse`, `hash`, `langcodes`, `textutil`, `ocrcues`, and the helpers in `ytdl`) have tests that run inside mpv against real MAI, yt-dlp and text recognition output in `test/fixtures/`:
+The pure Lua modules have unit tests that run inside mpv against fixtures in `test/fixtures/`:
 
 ```sh
 TEST_ROOT=$PWD mpv --no-config --idle=once --vo=null --ao=null --msg-level=all=no,run=info --script=test/run.lua
 ```
 
-- `test/fake_job.lua` drives the progress panel with a simulated job (no API calls).
-- `test/e2e.lua` runs real command sequences, e.g. `E2E_ACTIONS=generate,regenerate,generate:de` (see the file header).
-
-`PLAN.md` has the design and the API probe results behind the choices.
+`test/fake_job.lua` lets you preview the progress panel without calling any API, and `test/e2e.lua` runs real command sequences (see its header for usage).
