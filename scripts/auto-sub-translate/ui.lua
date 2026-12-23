@@ -81,10 +81,17 @@ end
 local function origin(w, h)
     local pos = state.opts.progress_position
     local m = 14
-    if pos == "top-right" then return RES_X - w - m, m end
     if pos == "bottom-left" then return m, RES_Y - h - 70 end
     if pos == "bottom-right" then return RES_X - w - m, RES_Y - h - 70 end
-    return m, m
+    -- progress_top_padding is in window pixels; convert to our virtual canvas
+    local top = m
+    local _, osd_h = mp.get_osd_size()
+    if osd_h and osd_h > 0 then
+        top = top + math.max(0, state.opts.progress_top_padding or 0) * RES_Y / osd_h
+    end
+    top = math.floor(math.max(m, math.min(top, RES_Y - h - m)) + 0.5) -- keep it on screen in tiny windows
+    if pos == "top-right" then return RES_X - w - m, top end
+    return m, top
 end
 
 local function stage_row(st, now, spin)

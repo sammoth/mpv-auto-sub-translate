@@ -8,9 +8,12 @@
 --   script-binding auto_sub_translate/toggle-progress
 --   script-message-to auto_sub_translate generate <lang>     (also regenerate <lang>)
 --   script-message-to auto_sub_translate rebuild-ass [<lang>] re-render cached subs with current style options
+--   script-message-to auto_sub_translate save [<lang>] [overwrite]  save cached subs next to the video
+--   script-binding auto_sub_translate/menu          open the menu (needs uosc)
 local mp = require "mp"
 local msg = require "mp.msg"
 local options = require "mp.options"
+local utils = require "mp.utils"
 
 do -- make sibling modules requirable regardless of how the script was loaded
     local dir = mp.get_script_directory and mp.get_script_directory()
@@ -19,6 +22,7 @@ end
 
 local Job = require "job"
 local ui = require "ui"
+local menu = require "menu"
 local cache = require "cache"
 local ass = require "ass"
 local segment = require "segment"
@@ -50,6 +54,7 @@ local opts = {
     ytdl_path = "",          -- "" = yt-dlp from PATH
     progress_ui = "overlay",
     progress_position = "top-left",
+    progress_top_padding = 0, -- extra space above the panel, in window pixels
     progress_font = "",
     progress_font_size = 18,
     -- Subtitle style: by default taken from mpv's own --sub-* options (sub-font,
@@ -242,12 +247,18 @@ local function sub_title(lang, transcript)
     return string.format("%s %s(auto)", langcodes.name(lang), transcript and "transcript " or "")
 end
 
-local function save_next_to_file(path, target, doc)
-    if not opts.save_next_to_file or path:match("^%a[%w+.-]*://") then return end
-    local utils = require "mp.utils"
+--- <video>.<lang>.ass next to a local file; nil for URLs.
+local function saved_path(path, target)
+    if path:match("^%a[%w+.-]*://") then return nil end
     local dir, name = utils.split_path(path)
     local base = name:gsub("%.[^.]+$", "")
-    local ok, err = cache.write_file(utils.join_path(dir, base .. "." .. target .. ".ass"), doc)
+    return utils.join_path(dir, base .. "." .. target .. ".ass")
+end
+
+local function save_next_to_file(path, target, doc)
+    local file = opts.save_next_to_file and saved_path(path, target)
+    if not file then return end
+    local ok, err = cache.write_file(file, doc)
     if not ok then msg.warn("could not save subtitle next to file: " .. tostring(err)) end
 end
 
@@ -255,6 +266,13 @@ local function short(s, n)
     if #s <= n then return s end
     return s:sub(1, n - 1):gsub("[\128-\191]*$", ""):gsub("[\192-\255]$", "") .. "…"
 end
+
+local function resolve_target(lang)
+    if lang == "" then lang = nil end
+    return langcodes.to_iso1(lang) or langcodes.to_iso1(opts.target_lang) or lang or opts.target_lang
+end
+
+local refresh_uosc -- defined below
 
 --- Re-render the cached subtitle files with the current style and (re)load them,
 -- without any API calls. Returns false if nothing is cached.
@@ -291,8 +309,7 @@ end
 local function start(force, lang)
     local ctx, err = media_context()
     if not ctx then return ui.flash(err, "error") end
-    local target = langcodes.to_iso1(lang ~= "" and lang or nil) or langcodes.to_iso1(opts.target_lang) or
-        (lang ~= "" and lang) or opts.target_lang
+    local target = resolve_target(lang)
     local source_id = ctx.source_id
     local P = cache.paths(ctx.key, source_id, target)
     local jkey = table.concat({ ctx.key, source_id, target }, "|")
@@ -345,12 +362,14 @@ local function start(force, lang)
     job.on_end = function(j)
         if jobs[jkey] == j then jobs[jkey] = nil end
         if j.state == "cancelled" then ui.flash("✕ cancelled", "warn", 2) end
+        refresh_uosc()
     end
     for _, s in ipairs(speech.stages_for(ctx)) do job:add_stage(s[1], s[2]) end
     job:add_stage("translate", "translate")
     jobs[jkey] = job
     local n = running_jobs()
     ui.show(job, n - 1)
+    refresh_uosc()
 
     local function is_current() return mp.get_property("path") == job.path end
 
@@ -426,12 +445,89 @@ end
 local function rebuild_ass(lang)
     local ctx, err = media_context()
     if not ctx then return ui.flash(err, "error") end
-    local target = langcodes.to_iso1(lang ~= "" and lang or nil) or langcodes.to_iso1(opts.target_lang) or opts.target_lang
+    local target = resolve_target(lang)
     local P = cache.paths(ctx.key, ctx.source_id, target)
     if not rerender(ctx, target, P) then return ui.flash("nothing cached for this file", "error") end
     ui.flash("✓ subtitles re-rendered", "ok", 2)
 end
 
+--- Copy the cached subtitle next to the video. Never replaces a different file unless asked to.
+local function save(lang, overwrite)
+    local ctx, err = media_context()
+    if not ctx then return ui.flash(err, "error") end
+    local target = resolve_target(lang)
+    local file = saved_path(ctx.path, target)
+    if not file then return ui.flash("can only save next to local files", "error") end
+    local doc = cache.read_file(cache.paths(ctx.key, ctx.source_id, target).tr_ass)
+    if not doc then return ui.flash("no " .. langcodes.name(target) .. " subtitles generated yet", "error") end
+    local _, name = utils.split_path(file)
+    if not overwrite and cache.exists(file) and cache.read_file(file) ~= doc then
+        return ui.flash(name .. " already exists", "error", 5)
+    end
+    local ok, werr = cache.write_file(file, doc)
+    if not ok then return ui.flash("could not save: " .. tostring(werr), "error", 6) end
+    msg.info("saved: " .. file)
+    ui.flash("✓ saved " .. name, "ok", 3)
+end
+
+--- uosc integration -----------------------------------------------------------
+
+local function menu_state()
+    local st = { running = false, running_here = false }
+    -- st.languages = langcodes.list() -- for the hidden language list in menu.lua
+    local path = mp.get_property("path")
+    local n, list = running_jobs()
+    for _, j in ipairs(list) do
+        if j.path == path then st.running_here = true end
+        if j.path == path or n == 1 then st.running = true end -- same rule as cancel()
+    end
+    local ctx, err = media_context()
+    if not ctx then st.error = err; return st end
+    st.target = resolve_target("")
+    st.target_name = langcodes.name(st.target)
+    local usable = cache.schema_ok(ctx.key)
+    local P = cache.paths(ctx.key, ctx.source_id, st.target)
+    st.cached = usable and cache.exists(P.tr_ass)
+    st.transcript = usable and cache.exists(P.transcript)
+    -- for _, l in ipairs(st.languages) do
+    --     l.cached = usable and cache.exists(cache.paths(ctx.key, ctx.source_id, l.code).tr_ass)
+    -- end
+    local file = saved_path(ctx.path, st.target)
+    st.can_save = file ~= nil
+    if file and st.cached and cache.exists(file) then
+        st.saved = cache.read_file(file) == cache.read_file(P.tr_ass) and "same" or "different"
+    end
+    return st
+end
+
+local function menu_open() return mp.get_property_native("user-data/uosc/menu/type") == menu.TYPE end
+
+local function send_menu(message)
+    return mp.commandv("script-message-to", "uosc", message, utils.format_json(menu.build(menu_state())))
+end
+
+local function toggle_menu()
+    if menu_open() then return mp.commandv("script-message-to", "uosc", "close-menu", menu.TYPE) end
+    if not send_menu("open-menu") then ui.flash("the menu needs uosc", "error") end
+end
+
+-- Broadcast, so it's harmless when uosc isn't installed.
+local function update_button()
+    mp.commandv("script-message", "set-button", menu.TYPE, utils.format_json(menu.button(running_jobs() > 0)))
+end
+
+refresh_uosc = function()
+    update_button()
+    if menu_open() then send_menu("update-menu") end
+end
+
+mp.register_script_message("uosc-version", update_button) -- uosc loaded after us
+update_button()                                           -- uosc loaded before us
+
+mp.add_key_binding(nil, "menu", toggle_menu)
+mp.register_script_message("menu", toggle_menu)
+mp.register_script_message("save", function(lang, mode) save(lang or "", mode == "overwrite") end)
+mp.register_script_message("toggle-progress", ui.toggle)
 mp.add_key_binding(nil, "generate", function() start(false, "") end)
 mp.add_key_binding(nil, "regenerate", function() start(true, "") end)
 mp.add_key_binding(nil, "cancel", cancel)

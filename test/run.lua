@@ -220,5 +220,29 @@ check(not ytdl.is_live(yinfo) and ytdl.is_live({ live_status = "is_live" }), "is
 local ra = ytdl.raw_option_args({ cookies = "/x/c.txt", ["no-check-certificates"] = "" })
 eq(table.concat(ra, " "), "--cookies /x/c.txt --no-check-certificates", "raw option args")
 
+-- uosc menu
+local menu = require "menu"
+local function find_item(st, title)
+    st.target, st.target_name = "en", "English"
+    for _, it in ipairs(menu.build(st).items) do if it.title == title then return it end end
+end
+local SAVE, GENERATE, LOAD = "Save next to video", "Generate new subtitles", "Load existing subtitles"
+check(find_item({}, "No English subtitles generated yet"), "menu: status when nothing cached")
+check(find_item({}, GENERATE) and not find_item({}, LOAD), "menu: generate when nothing cached")
+check(find_item({ cached = true }, "English subtitles already generated"), "menu: status when cached")
+check(find_item({ cached = true }, LOAD) and not find_item({ cached = true }, GENERATE), "menu: load when cached")
+check(not find_item({}, SAVE) and not find_item({}, "Cancel"), "menu: no save/cancel when idle and uncached")
+check(not find_item({}, "Translate to…"), "menu: language list hidden")
+local here = { running = true, running_here = true }
+check(find_item(here, "Cancel") and find_item(here, "Generating subtitles…"), "menu: status and cancel while running")
+check(not find_item(here, GENERATE), "menu: no generate while running")
+check(find_item({ running = true }, GENERATE), "menu: generate while another file's job runs")
+check(not find_item({ running = true, running_here = true, cached = true }, "Regenerate from scratch"), "menu: no regenerate while running")
+eq(#find_item({ cached = true, can_save = true }, SAVE).value, 4, "menu: plain save doesn't overwrite")
+eq(find_item({ cached = true, can_save = true, saved = "different" }, SAVE).value[5], "overwrite", "menu: overwrite is explicit")
+eq(find_item({ cached = true, can_save = true, saved = "same" }, SAVE), nil, "menu: already saved")
+eq(find_item({ cached = true }, SAVE).selectable, false, "menu: can't save URLs")
+eq(find_item({ error = "nothing is playing" }, "nothing is playing").selectable, false, "menu: error state")
+
 print(("%d passed, %d failed"):format(passes, failures))
 mp.command(failures == 0 and "quit 0" or "quit 1")

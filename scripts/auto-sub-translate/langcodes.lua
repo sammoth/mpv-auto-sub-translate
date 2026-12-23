@@ -61,6 +61,14 @@ function M.to_iso2(code)
     return iso1 and LANGS[iso1][2] or code
 end
 
+--- All known languages as { { code, name } }, sorted by name.
+function M.list()
+    local out = {}
+    for iso1, t in pairs(LANGS) do out[#out + 1] = { code = iso1, name = t[1] } end
+    table.sort(out, function(a, b) return a.name < b.name end)
+    return out
+end
+
 function M.no_space(code)
     return NO_SPACE[M.to_iso1(code) or ""] == true
 end

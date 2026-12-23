@@ -40,11 +40,20 @@ alt+j        script-message-to auto_sub_translate generate ja   # one-off target
 - **generate**: loads cached subtitles for this file + audio track + target language, if present. If only the transcript is cached (e.g. a new target language), it runs just the translation. Otherwise it runs the full pipeline. Pressing it again while a job runs re-shows the panel.
 - **regenerate**: cancels any running job and re-runs everything from scratch, overwriting the cache for that target. Our previously added tracks are replaced, not duplicated.
 - **cancel**: stops the running job. Stages that already finished stay cached; nothing partial is written.
+- `script-message-to auto_sub_translate save [lang] [overwrite]`: saves the cached subtitles next to a local video as `<video>.<lang>.ass`. A different file with that name is only replaced with `overwrite`.
 - `script-message-to auto_sub_translate rebuild-ass [lang]`: re-renders cached subtitles with the current style options, without any API calls.
 
 The translation is added and selected as the primary subtitle. The original-language transcript is added too, but not selected.
 
 Choose the language you want transcribed by selecting that audio track before generating.
+
+## uosc menu
+
+With [uosc](https://github.com/tomasklaen/uosc) installed, `script-binding auto_sub_translate/menu` opens a menu with all of the above for the default `target_lang`. Its first line says whether subtitles have already been generated for this file. For a control bar button that opens it (highlighted while a job runs), add this to `controls=` in `uosc.conf`:
+
+```
+<has_audio>button:auto_sub_translate
+```
 
 ## YouTube and other online videos
 
