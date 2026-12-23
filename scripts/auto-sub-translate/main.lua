@@ -1,14 +1,18 @@
 -- auto-sub-translate: transcribe the current audio track with MAI-Transcribe
--- (via OpenRouter), then translate it with an LLM into a styled ASS subtitle.
+-- (via OpenRouter) and/or read on-screen text with Apple's Vision framework,
+-- then translate it with an LLM into a styled ASS subtitle.
+--
+-- What gets translated is the mode: "speech", "text" (all on-screen text: captions
+-- and signs), "speech+signs" (no captions) or "speech+text" (everything).
 --
 -- Commands (bind in input.conf):
 --   script-binding auto_sub_translate/generate      load cached subs or generate them
 --   script-binding auto_sub_translate/regenerate    generate from scratch, overwrite cache
 --   script-binding auto_sub_translate/cancel
 --   script-binding auto_sub_translate/toggle-progress
---   script-message-to auto_sub_translate generate <lang>     (also regenerate <lang>)
---   script-message-to auto_sub_translate rebuild-ass [<lang>] re-render cached subs with current style options
---   script-message-to auto_sub_translate save [<lang>] [overwrite]  save cached subs next to the video
+--   script-message-to auto_sub_translate generate [<lang>] [<mode>]     (also regenerate; "" = default)
+--   script-message-to auto_sub_translate rebuild-ass [<lang>] [<mode>] re-render cached subs with current style options
+--   script-message-to auto_sub_translate save [<lang>] [overwrite] [<mode>]  save cached subs next to the video
 --   script-binding auto_sub_translate/menu          open the menu (needs uosc)
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -23,18 +27,21 @@ end
 local Job = require "job"
 local ui = require "ui"
 local menu = require "menu"
+local modes = require "modes"
 local cache = require "cache"
 local ass = require "ass"
 local segment = require "segment"
 local langcodes = require "langcodes"
 local openrouter = require "openrouter"
 local speech = require "sources.speech"
+local ocr = require "sources.ocr"
 local translator = require "translator"
 local ytdl = require "ytdl"
 
 local opts = {
     auto = false,
     target_lang = "en",
+    mode = "speech",         -- speech | text | speech+signs | speech+text
     transcribe_model = "microsoft/mai-transcribe-2.5",
     translate_model = "google/gemini-4-hydrogen",
     translate_reasoning = "low",
@@ -52,6 +59,12 @@ local opts = {
     ffmpeg_path = "ffmpeg",
     curl_path = "curl",
     ytdl_path = "",          -- "" = yt-dlp from PATH
+    ocr_langs = "",          -- "" = detect; else Vision languages, e.g. "ko-KR,en-US"
+    ocr_fps = 2,             -- samples per second (changes are then located more precisely)
+    ocr_size = 720,          -- short side of the picture given to the OCR, in pixels
+    ocr_processes = 4,
+    ocr_helper_path = "",    -- "" = build it with swiftc on first use
+    ocr_caption_position = "above", -- above | cover
     progress_ui = "overlay",
     progress_position = "top-left",
     progress_top_padding = 0, -- extra space above the panel, in window pixels
@@ -152,6 +165,7 @@ local function ass_opts(lang, title, aspect)
         speaker_colors = opts.speaker_colors,
         lightness = opts.pastel_lightness, saturation = opts.pastel_saturation, hue_offset = opts.hue_offset,
         nospace = langcodes.no_space(lang), title = title,
+        caption_position = opts.ocr_caption_position,
     }
     if opts.ass_font ~= "" then s.font = opts.ass_font end
     if opts.ass_font_size > 0 then s.font_size = opts.ass_font_size * k end
@@ -160,64 +174,180 @@ local function ass_opts(lang, title, aspect)
     return s
 end
 
+--- The video track to read on-screen text from, or nil.
+local function video_source(input)
+    local track = mp.get_property_native("current-tracks/video")
+    if not track or track.image or track.albumart then return nil end
+    if track.external and track["external-filename"] then
+        input = track["external-filename"]
+        return { input = input, map = "0:v:0", source_id = ocr.source_id({ external = input }) }
+    end
+    return { input = input, map = track["ff-index"] and ("0:" .. track["ff-index"]) or "0:v:0",
+        source_id = ocr.source_id({ id = track.id, ff_index = track["ff-index"] }) }
+end
+
 --- Information about what is playing now.
+-- ctx.audio = { input, map, source_id, track_lang, download? } and
+-- ctx.video = { input, map, source_id, download? } are nil if there is no such track.
 local function media_context()
     local path = mp.get_property("path")
     if not path or path == "" then return nil, "nothing is playing" end
-    local track = mp.get_property_native("current-tracks/audio")
-    if not track then return nil, "no audio track selected" end
     local input = mp.get_property("stream-open-filename") or path
-    local map
-    if track.external and track["external-filename"] then
-        input = track["external-filename"]
-        map = "0:a:0"
-    elseif track["ff-index"] then
-        map = "0:" .. track["ff-index"]
-    else
-        map = "0:a:0"
-    end
-    local t = { id = track.id, ff_index = track["ff-index"], lang = track.lang,
-        external = track.external and track["external-filename"] or nil }
     local duration = mp.get_property_number("duration")
     if duration and duration <= 0 then duration = nil end
     local ctx = {
         path = path,
         key = cache.media_key(path),
         title = mp.get_property("media-title") or path,
-        input = input,
-        map = map,
         duration = duration,
         aspect = video_aspect(),
-        track = t,
-        track_lang = langcodes.to_iso1(track.lang),
+        video = video_source(input),
     }
+
+    local track = mp.get_property_native("current-tracks/audio")
+    if track then
+        local external = track.external and track["external-filename"] or nil
+        ctx.audio = {
+            input = external or input,
+            map = not external and track["ff-index"] and ("0:" .. track["ff-index"]) or "0:a:0",
+            track_lang = langcodes.to_iso1(track.lang),
+            source_id = speech.source_id({ id = track.id, ff_index = track["ff-index"], lang = track.lang,
+                external = external }),
+        }
+    end
 
     -- Sources mpv opened through yt-dlp (YouTube etc.): let yt-dlp fetch the selected
     -- audio format. Also covers EDL streams when ytdl_hook's info isn't available.
     local is_url = path:match("^%a[%w+.-]*://") ~= nil
     local info, raw = nil, nil
     if is_url then info, raw = ytdl.detect(path) end
-    if info or (is_url and input:match("^edl://") and not track.external) then
+    if info or (is_url and input:match("^edl://") and not (track and track.external)) then
         if ytdl.is_live(info) then return nil, "live streams aren't supported" end
-        local fmt = ytdl.pick_format(info, track.title)
         ctx.key = ytdl.cache_key(info) or ctx.key
-        ctx.track_lang = langcodes.to_iso1(fmt and fmt.language) or ctx.track_lang
         ctx.duration = (info and tonumber(info.duration)) or ctx.duration
-        ctx.input, ctx.map = nil, nil
-        ctx.source_id = "speech-yt-" .. (ctx.track_lang or (fmt and ("f" .. fmt.format_id:gsub("[^%w_-]", "_"))) or "und")
-        ctx.download = {
-            ytdl = ytdl.executable(opts.ytdl_path),
-            url = path,
-            format = fmt and fmt.format_id or "ba/b",
-            raw_json = raw,
-            size = fmt and tonumber(fmt.filesize or fmt.filesize_approx) or nil,
-            raw_args = ytdl.raw_option_args(mp.get_property_native("ytdl-raw-options")),
-        }
+        ctx.ytdl_json = raw
+        local function download(format, size)
+            return { ytdl = ytdl.executable(opts.ytdl_path), url = path, format = format, size = size,
+                raw_args = ytdl.raw_option_args(mp.get_property_native("ytdl-raw-options")) }
+        end
+        if ctx.audio then
+            local fmt = ytdl.pick_format(info, track.title)
+            local lang = langcodes.to_iso1(fmt and fmt.language) or ctx.audio.track_lang
+            ctx.audio = {
+                track_lang = lang,
+                source_id = "speech-yt-" .. (lang or (fmt and ("f" .. fmt.format_id:gsub("[^%w_-]", "_"))) or "und"),
+                download = download(fmt and fmt.format_id or "ba/b", fmt and tonumber(fmt.filesize or fmt.filesize_approx) or nil),
+            }
+        end
+        if ctx.video then
+            -- the OCR works on a 720p picture, so there's no point in fetching 4K
+            ctx.video = { source_id = "ocr-yt", download = download("bv[height<=1080]/bv*[height<=1080]/bv*/b") }
+        end
     elseif input:match("^edl://") then
         return nil, "unsupported source (EDL)"
     end
-    ctx.source_id = ctx.source_id or speech.source_id(t)
     return ctx
+end
+
+--- Mode for a command argument ("" = the mode option). Returns nil, error if it can't be used here.
+local function resolve_mode(ctx, mode)
+    if not mode or mode == "" then mode = opts.mode end
+    if not modes.CONTENTS[mode] then return nil, "unknown mode: " .. tostring(mode) end
+    if mode ~= "text" and not ctx.audio then return nil, "no audio track selected" end
+    if mode ~= "speech" then
+        if not ocr.supported() then return nil, "reading on-screen text needs macOS" end
+        if not ctx.video then return nil, "no video track selected" end
+    end
+    return mode
+end
+
+--- Subtitle files of a mode. These are only renderings, for mpv to load; see read_stored for the data.
+local function mode_paths(ctx, mode, target)
+    local A, V = ctx.audio, ctx.video
+    local id = mode == "speech" and A.source_id or mode == "text" and V.source_id
+        or (mode:gsub("%+", "-") .. "-" .. A.source_id .. "-" .. V.source_id)
+    return cache.paths(ctx.key, id, target)
+end
+
+--- Where a source's raw data is cached.
+local function source_path(ctx, name)
+    if name == "speech" then return cache.paths(ctx.key, ctx.audio.source_id).transcript end
+    return utils.join_path(cache.source_dir(ctx.key, ctx.video.source_id), "ocr.jsonl")
+end
+
+local function speech_source(ctx, tr, cues)
+    return modes.source("speech", cues, langcodes.to_iso1(tr.language) or ctx.audio.track_lang)
+end
+local function text_source(obs, cues) return modes.source("text", cues, obs.language) end
+
+local parsed = {} -- path -> { stamp, source }; parsing a long film's data for every menu update would be slow
+
+--- The sources with cached data: { speech?, text? } (see modes.source).
+local function cached_sources(ctx)
+    local out = {}
+    if not cache.schema_ok(ctx.key) then return out end
+    local function get(name, load)
+        local path = source_path(ctx, name)
+        local info = utils.file_info(path)
+        if not info then return end
+        local stamp = string.format("%s|%s|%.3f", info.mtime, info.size, ctx.aspect)
+        if not parsed[path] or parsed[path].stamp ~= stamp then
+            local source = load(path)
+            if not source then return end
+            parsed[path] = { stamp = stamp, source = source }
+        end
+        out[name] = parsed[path].source
+    end
+    if ctx.audio then
+        get("speech", function(path)
+            local tr = cache.read_json(path)
+            if type(tr) ~= "table" or type(tr.words) ~= "table" then return nil end
+            local source = speech_source(ctx, tr, segment.build_cues(tr))
+            source.created = tr.created
+            return source
+        end)
+    end
+    if ctx.video and ocr.supported() then
+        get("text", function(path)
+            local obs = ocr.load(path)
+            return obs and text_source(obs, ocr.cues(obs, ctx.aspect))
+        end)
+    end
+    return out
+end
+
+--- The one stored translation for this file (with these tracks) and language.
+local function stored_path(ctx, target)
+    local id = "translation-" .. (ctx.audio and ctx.audio.source_id or "noaudio") .. "-" ..
+        (ctx.video and ctx.video.source_id or "novideo")
+    return utils.join_path(cache.source_dir(ctx.key, id), target .. ".json")
+end
+
+--- Returns { mode, sources = { name -> fingerprint }, texts = { cue key -> text } } or nil.
+local function read_stored(ctx, target, sources)
+    if not cache.schema_ok(ctx.key) then return nil end
+    local t = cache.read_json(stored_path(ctx, target))
+    if type(t) == "table" and modes.CONTENTS[t.mode or ""] and type(t.cues) == "table" and type(t.sources) == "table" then
+        t.texts = {}
+        for _, c in ipairs(t.cues) do t.texts[c.key] = c.text end
+        return t
+    end
+    -- speech translations made by versions before modes existed
+    local speech_src = sources.speech
+    t = speech_src and cache.read_json(cache.paths(ctx.key, ctx.audio.source_id, target).tr_json)
+    if type(t) ~= "table" or (t.created or 0) < (speech_src.created or 0) then return nil end
+    local texts = {}
+    for _, c in ipairs(type(t.cues) == "table" and t.cues or {}) do texts["s" .. c.id] = c.text end
+    return { mode = "speech", sources = { speech = speech_src.fingerprint }, texts = texts }
+end
+
+--- What a request would do (see modes.plan), and the cached data it's based on.
+local function make_plan(ctx, mode, target, force)
+    local sources = cached_sources(ctx)
+    local stored = read_stored(ctx, target, sources)
+    return modes.plan({ mode = mode, force = force, stored = stored, sources = sources,
+        usable = function(m) return resolve_mode(ctx, m) ~= nil end,
+        same = function(lang) return langcodes.same(lang, target) end }), sources, stored
 end
 
 local function find_sub_track(file)
@@ -243,8 +373,10 @@ local function load_sub(file, flag, title, lang)
     mp.commandv("sub-add", file, flag, title, lang or "")
 end
 
-local function sub_title(lang, transcript)
-    return string.format("%s %s(auto)", langcodes.name(lang), transcript and "transcript " or "")
+local function sub_title(lang, transcript, mode)
+    local what = ({ text = "on-screen text ", ["speech+signs"] = "speech + signs ", ["speech+text"] = "speech + text " })[mode] or ""
+    return string.format("%s %s%s(auto)", lang and langcodes.name(lang) or "Original", what,
+        transcript and (mode == "text" and "original " or "transcript ") or "")
 end
 
 --- <video>.<lang>.ass next to a local file; nil for URLs.
@@ -274,158 +406,187 @@ end
 
 local refresh_uosc -- defined below
 
---- Re-render the cached subtitle files with the current style and (re)load them,
--- without any API calls. Returns false if nothing is cached.
-local function rerender(ctx, target, P)
-    local tr = cache.read_json(P.transcript)
-    if type(tr) ~= "table" or type(tr.words) ~= "table" then return false end
-    local cues = segment.build_cues(tr)
-    local src = langcodes.to_iso1(tr.language) or ctx.track_lang
-    local src_doc = ass.render(cues, ass_opts(src, ctx.title .. " — transcript", ctx.aspect))
-    cache.write_file(P.source_ass, src_doc)
-    remove_sub_track(P.source_ass)
-    local trj = cache.read_json(P.tr_json)
-    if type(trj) == "table" and type(trj.cues) == "table" then
-        local map = {}
-        for _, c in ipairs(trj.cues) do map[c.id] = c.text end
-        local tcues = {}
-        for i, c in ipairs(cues) do
-            tcues[i] = { id = c.id, start = c.start, end_ = c.end_, speaker = c.speaker, text = map[c.id] or c.text }
-        end
-        cache.write_file(P.tr_ass, ass.render(tcues, ass_opts(target, ctx.title, ctx.aspect)))
-        remove_sub_track(P.tr_ass)
-        load_sub(P.source_ass, "auto", sub_title(src, true), langcodes.to_iso2(src))
-        load_sub(P.tr_ass, "select", sub_title(target), langcodes.to_iso2(target))
-    elseif type(trj) == "table" and trj.same_language then
-        cache.write_file(P.tr_ass, src_doc)
-        remove_sub_track(P.tr_ass)
-        load_sub(P.tr_ass, "select", sub_title(target), langcodes.to_iso2(target))
-    else
-        load_sub(P.source_ass, "select", sub_title(src, true), langcodes.to_iso2(src))
-    end
-    return true
+--- A mode's subtitles, extracted from the stored translation: translated and original document.
+local function compose(ctx, mode, target, sources, stored)
+    local lang = (modes.has_speech(mode) and sources.speech or sources.text).lang
+    local cues = modes.combine(mode, sources)
+    local original = ass.render(cues, ass_opts(lang, ctx.title .. " — transcript", ctx.aspect))
+    for _, c in ipairs(cues) do c.text = stored.texts[c.key] or c.text end
+    return ass.render(cues, ass_opts(target, ctx.title, ctx.aspect)), original, lang
 end
 
-local function start(force, lang)
+--- Load a mode's subtitles into mpv, (re)writing the files if needed. Returns the document and its file.
+local function show(ctx, mode, target, sources, stored, is_current)
+    local P = mode_paths(ctx, mode, target)
+    local doc, original, lang = compose(ctx, mode, target, sources, stored)
+    cache.mkdirp(P.dir)
+    for file, content in pairs({ [P.source_ass] = original, [P.tr_ass] = doc }) do
+        if cache.read_file(file) ~= content then
+            cache.write_file(file, content)
+            if is_current then remove_sub_track(file) end
+        end
+    end
+    if is_current then
+        load_sub(P.source_ass, "auto", sub_title(lang, true, mode), langcodes.to_iso2(lang))
+        load_sub(P.tr_ass, "select", sub_title(target, false, mode), langcodes.to_iso2(target))
+    end
+    return doc, P.tr_ass
+end
+
+local function start(force, lang, mode_arg)
     local ctx, err = media_context()
     if not ctx then return ui.flash(err, "error") end
+    local mode, merr = resolve_mode(ctx, mode_arg)
+    if not mode then return ui.flash(merr, "error") end
     local target = resolve_target(lang)
-    local source_id = ctx.source_id
-    local P = cache.paths(ctx.key, source_id, target)
-    local jkey = table.concat({ ctx.key, source_id, target }, "|")
+    local store = stored_path(ctx, target)
+    local plan, sources, stored = make_plan(ctx, mode, target, force)
 
-    local existing = jobs[jkey]
+    if plan.load then
+        local _, file = show(ctx, mode, target, sources, stored, true)
+        msg.info("loaded from cache: " .. file .. " (from the " .. stored.mode .. " translation)")
+        refresh_uosc()
+        return ui.flash("✓ " .. langcodes.name(target) .. " subtitles loaded from cache", "ok", 3)
+    end
+
+    -- one job at a time per stored translation
+    local existing = jobs[store]
     if existing and existing:alive() then
         if not force then
+            if existing.mode ~= mode then
+                return ui.flash("already generating " .. modes.NAMES[existing.mode] .. "; cancel that first", "warn", 4)
+            end
             local n = running_jobs()
             return ui.show(existing, n - 1)
         end
         existing:cancel()
     end
 
-    if not force and cache.schema_ok(ctx.key) and cache.exists(P.tr_ass) then
-        -- re-render if the subtitle style (mpv sub-* options / ass_* options) changed since caching
-        local head = (cache.read_file(P.tr_ass) or ""):sub(1, 300)
-        if ass.read_signature(head) ~= ass.style_signature(ass_opts(target, nil, ctx.aspect)) and rerender(ctx, target, P) then
-            msg.info("loaded from cache: " .. P.tr_ass .. " (re-rendered with current style)")
-            return ui.flash("✓ " .. langcodes.name(target) .. " subtitles loaded from cache", "ok", 3)
-        end
-        if cache.exists(P.source_ass) and P.source_ass ~= P.tr_ass then
-            local meta = cache.read_json(P.tr_json) or {}
-            if not meta.same_language then
-                load_sub(P.source_ass, "auto", sub_title(meta.source_lang or ctx.track_lang, true),
-                    langcodes.to_iso2(meta.source_lang or ctx.track_lang))
-            end
-        end
-        load_sub(P.tr_ass, "select", sub_title(target), langcodes.to_iso2(target))
-        msg.info("loaded from cache: " .. P.tr_ass)
-        return ui.flash("✓ " .. langcodes.name(target) .. " subtitles loaded from cache", "ok", 3)
-    end
-
-    if not cache.mkdirp(P.dir) then return ui.flash("cannot create cache directory " .. P.dir, "error", 6) end
-    if force then
-        remove_sub_track(P.tr_ass)
-        remove_sub_track(P.source_ass)
+    local work = plan.work
+    local track_lang = modes.has_speech(work) and ctx.audio.track_lang or nil
+    local paths = {
+        speech = modes.has_speech(work) and source_path(ctx, "speech") or nil,
+        text = modes.has_text(work) and source_path(ctx, "text") or nil,
+    }
+    for _, file in ipairs({ store, paths.speech or store, paths.text or store }) do
+        local dir = utils.split_path(file)
+        if not cache.mkdirp(dir) then return ui.flash("cannot create cache directory " .. dir, "error", 6) end
     end
     cache.update_meta(ctx.key, { schema = cache.SCHEMA, title = ctx.title, path_seen = ctx.path,
         duration = ctx.duration })
 
     local job = Job.new({
-        key = jkey,
+        key = store,
+        mode = mode,
         path = ctx.path,
-        header = string.format("%s → %s", ctx.track_lang or "auto", target),
+        header = string.format("%s → %s · %s", track_lang or "auto", target, modes.NAMES[work]),
         subtitle = short(ctx.title, 48),
         on_change = ui.job_changed,
     })
     job.tmp = cache.tmp_dir(job.id)
     job.cleanup = function(j) cache.rmtree(j.tmp) end
     job.on_end = function(j)
-        if jobs[jkey] == j then jobs[jkey] = nil end
+        if jobs[store] == j then jobs[store] = nil end
         if j.state == "cancelled" then ui.flash("✕ cancelled", "warn", 2) end
         refresh_uosc()
     end
-    for _, s in ipairs(speech.stages_for(ctx)) do job:add_stage(s[1], s[2]) end
+    if paths.speech then for _, st in ipairs(speech.stages_for(ctx.audio)) do job:add_stage(st[1], st[2]) end end
+    if paths.text then for _, st in ipairs(ocr.stages_for(ctx.video)) do job:add_stage(st[1], st[2]) end end
     job:add_stage("translate", "translate")
-    jobs[jkey] = job
+    jobs[store] = job
     local n = running_jobs()
     ui.show(job, n - 1)
     refresh_uosc()
 
     local function is_current() return mp.get_property("path") == job.path end
 
-    if ctx.download and ctx.download.raw_json then
+    local info_json
+    if ctx.ytdl_json then
         -- hand mpv's yt-dlp info to yt-dlp, so it doesn't have to look the video up again
-        local f = require("mp.utils").join_path(job.tmp, "info.json")
-        if cache.write_file(f, ctx.download.raw_json) then ctx.download.info_json = f end
+        local f = utils.join_path(job.tmp, "info.json")
+        if cache.write_file(f, ctx.ytdl_json) then info_json = f end
     end
 
-    speech.run(job, {
-        input = ctx.input, map = ctx.map, duration = ctx.duration, track_lang = ctx.track_lang,
-        download = ctx.download,
-        keyterms = split_csv(opts.keyterms), opts = opts, paths = P, force = force, tmp = job.tmp,
-    }, function(_, tr, cues)
-        if not job:alive() then return end
-        local src = langcodes.to_iso1(tr.language) or ctx.track_lang
-        job.header = string.format("%s → %s", src or "?", target)
-        local src_doc = ass.render(cues, ass_opts(src, ctx.title .. " — transcript", ctx.aspect))
-        cache.write_file(P.source_ass, src_doc)
-        local same = src ~= nil and langcodes.same(src, target)
-        if is_current() then
-            if force then remove_sub_track(P.source_ass) end
-            load_sub(P.source_ass, same and "select" or "auto", sub_title(src, true), langcodes.to_iso2(src))
-        end
-        if same then
-            job:skip_stage("translate", "already " .. langcodes.name(target))
-            cache.write_json(P.tr_json, { schema = cache.SCHEMA, same_language = true, source_lang = src,
-                created = os.time() })
-            cache.write_file(P.tr_ass, src_doc)
-            save_next_to_file(ctx.path, target, src_doc)
-            return job:succeed(langcodes.name(target) .. " subtitles ready")
-        end
+    -- When a saved translation is being replaced, fresh source data only replaces the old data
+    -- together with it, so that a failed or cancelled job loses nothing.
+    local commit = {}
+    local function output(name, fresh)
+        if not (fresh and stored) then return paths[name] end
+        local tmp = utils.join_path(job.tmp, name == "speech" and "transcript.json" or "ocr.jsonl")
+        commit[tmp] = paths[name]
+        return tmp
+    end
 
+    local result = {} -- name -> source
+    local function finish(cues, translations, info)
+        for tmp, path in pairs(commit) do
+            local ok, rerr = os.rename(tmp, path)
+            if not ok then return job:fail("translate", "could not write cache: " .. tostring(rerr)) end
+        end
+        local saved = { schema = cache.SCHEMA, mode = work, target = target, sources = {}, cues = {},
+            model = info.model, glossary = info.glossary, missing = info.missing, cost = job.cost, created = os.time() }
+        for name, source in pairs(result) do saved.sources[name] = source.fingerprint end
+        local texts = {}
+        for i, c in ipairs(cues) do
+            texts[c.key] = translations[c.id] or c.text
+            saved.cues[i] = { key = c.key, text = texts[c.key] }
+        end
+        local ok, werr = cache.write_json(store, saved)
+        if not ok then return job:fail("translate", "could not write cache: " .. tostring(werr)) end
+        local doc = show(ctx, mode, target, result, { texts = texts }, is_current())
+        save_next_to_file(ctx.path, target, doc)
+        job:succeed(langcodes.name(target) .. " subtitles ready" .. (is_current() and "" or " (cached)"))
+    end
+
+    local function source_done(name, source)
+        if not job:alive() then return end
+        result[name] = source
+        if (paths.speech and not result.speech) or (paths.text and not result.text) then return end
+        local cues = modes.combine(work, result)
+        if #cues == 0 then
+            return job:fail(paths.text and "ocr" or "transcribe",
+                work == "text" and "no on-screen text found" or "no speech or on-screen text found")
+        end
+        local src = (result.speech or result.text).lang
+        job.header = string.format("%s → %s · %s", src or "?", target, modes.NAMES[work])
+        -- speech already in the target language is only sent as context, for the on-screen text
+        local speech_done = result.speech ~= nil and src ~= nil and langcodes.same(src, target)
+        local todo = 0
+        for _, c in ipairs(cues) do
+            if speech_done and not c.kind then c.done = true else todo = todo + 1 end
+        end
+        if todo == 0 then
+            job:skip_stage("translate", "already " .. langcodes.name(target))
+            return finish(cues, {}, {})
+        end
         job:start("translate")
-        translator.run(job, { cues = cues, src = src, tgt = target, title = ctx.title, opts = opts, tmp = job.tmp },
+        translator.run(job, { cues = cues, src = not speech_done and src or nil, tgt = target, title = ctx.title,
+            mode = work, speech_done = speech_done, opts = opts, tmp = job.tmp },
             function(terr, translations, info)
                 if terr then return job:fail("translate", terr) end
-                local tcues, stored = {}, {}
-                for i, c in ipairs(cues) do
-                    local text = translations[c.id] or c.text
-                    tcues[i] = { id = c.id, start = c.start, end_ = c.end_, speaker = c.speaker, text = text }
-                    stored[i] = { id = c.id, text = text }
-                end
-                local doc = ass.render(tcues, ass_opts(target, ctx.title, ctx.aspect))
-                cache.write_json(P.tr_json, { schema = cache.SCHEMA, source_lang = src, target = target,
-                    model = info.model, glossary = info.glossary, missing = info.missing, cues = stored,
-                    cost = job.cost, created = os.time() })
-                cache.write_file(P.tr_ass, doc)
-                save_next_to_file(ctx.path, target, doc)
-                if is_current() then
-                    if force then remove_sub_track(P.tr_ass) end
-                    load_sub(P.tr_ass, "select", sub_title(target), langcodes.to_iso2(target))
-                end
-                job:succeed(langcodes.name(target) .. " subtitles ready" .. (is_current() and "" or " (cached)"))
+                for _, c in ipairs(cues) do if c.done then translations[c.id] = c.text end end
+                finish(cues, translations, info)
             end)
-    end)
+    end
+
+    -- the sources run side by side; the job itself stops everything if one fails
+    if paths.speech then
+        local A = ctx.audio
+        if A.download then A.download.info_json = info_json end
+        speech.run(job, {
+            input = A.input, map = A.map, duration = ctx.duration, track_lang = A.track_lang, download = A.download,
+            keyterms = split_csv(opts.keyterms), opts = opts, force = plan.transcribe, tmp = job.tmp,
+            paths = { transcript = output("speech", plan.transcribe) }, allow_empty = paths.text ~= nil,
+        }, function(_, tr, cues) source_done("speech", speech_source(ctx, tr, cues)) end)
+    end
+    if paths.text and job:alive() then
+        local V = ctx.video
+        if V.download then V.download.info_json = info_json end
+        ocr.run(job, {
+            input = V.input, map = V.map, duration = ctx.duration, aspect = ctx.aspect, download = V.download,
+            opts = opts, path = output("text", plan.read), force = plan.read, tmp = job.tmp,
+        }, function(obs, cues) source_done("text", text_source(obs, cues)) end)
+    end
 end
 
 local function cancel()
@@ -442,24 +603,30 @@ local function cancel()
 end
 
 --- Re-render cached subtitles with the current style options (no API calls).
-local function rebuild_ass(lang)
+local function rebuild_ass(lang, mode_arg)
     local ctx, err = media_context()
     if not ctx then return ui.flash(err, "error") end
+    local mode, merr = resolve_mode(ctx, mode_arg)
+    if not mode then return ui.flash(merr, "error") end
     local target = resolve_target(lang)
-    local P = cache.paths(ctx.key, ctx.source_id, target)
-    if not rerender(ctx, target, P) then return ui.flash("nothing cached for this file", "error") end
+    local plan, sources, stored = make_plan(ctx, mode, target)
+    if not plan.load then return ui.flash("no " .. langcodes.name(target) .. " " .. modes.NAMES[mode] .. " subtitles saved yet", "error") end
+    show(ctx, mode, target, sources, stored, true)
     ui.flash("✓ subtitles re-rendered", "ok", 2)
 end
 
 --- Copy the cached subtitle next to the video. Never replaces a different file unless asked to.
-local function save(lang, overwrite)
+local function save(lang, overwrite, mode_arg)
     local ctx, err = media_context()
     if not ctx then return ui.flash(err, "error") end
+    local mode, merr = resolve_mode(ctx, mode_arg)
+    if not mode then return ui.flash(merr, "error") end
     local target = resolve_target(lang)
     local file = saved_path(ctx.path, target)
     if not file then return ui.flash("can only save next to local files", "error") end
-    local doc = cache.read_file(cache.paths(ctx.key, ctx.source_id, target).tr_ass)
-    if not doc then return ui.flash("no " .. langcodes.name(target) .. " subtitles generated yet", "error") end
+    local plan, sources, stored = make_plan(ctx, mode, target)
+    if not plan.load then return ui.flash("no " .. langcodes.name(target) .. " " .. modes.NAMES[mode] .. " subtitles saved yet", "error") end
+    local doc = compose(ctx, mode, target, sources, stored)
     local _, name = utils.split_path(file)
     if not overwrite and cache.exists(file) and cache.read_file(file) ~= doc then
         return ui.flash(name .. " already exists", "error", 5)
@@ -472,9 +639,19 @@ end
 
 --- uosc integration -----------------------------------------------------------
 
+--- Mode of the generated subtitle on screen, if any.
+local function shown_mode(ctx, target)
+    local file = (mp.get_property_native("current-tracks/sub") or {})["external-filename"]
+    for _, mode in ipairs(modes.LIST) do
+        if file and resolve_mode(ctx, mode) then
+            local P = mode_paths(ctx, mode, target)
+            if file == P.tr_ass or file == P.source_ass then return mode end
+        end
+    end
+end
+
 local function menu_state()
     local st = { running = false, running_here = false }
-    -- st.languages = langcodes.list() -- for the hidden language list in menu.lua
     local path = mp.get_property("path")
     local n, list = running_jobs()
     for _, j in ipairs(list) do
@@ -485,17 +662,29 @@ local function menu_state()
     if not ctx then st.error = err; return st end
     st.target = resolve_target("")
     st.target_name = langcodes.name(st.target)
-    local usable = cache.schema_ok(ctx.key)
-    local P = cache.paths(ctx.key, ctx.source_id, st.target)
-    st.cached = usable and cache.exists(P.tr_ass)
-    st.transcript = usable and cache.exists(P.transcript)
-    -- for _, l in ipairs(st.languages) do
-    --     l.cached = usable and cache.exists(cache.paths(ctx.key, ctx.source_id, l.code).tr_ass)
-    -- end
+    st.online = ctx.video ~= nil and ctx.video.download ~= nil
+    st.plans = {}
+    local ready, sources, stored = {}, nil, nil
+    for _, mode in ipairs(modes.LIST) do
+        if resolve_mode(ctx, mode) then
+            local plan
+            plan, sources, stored = make_plan(ctx, mode, st.target)
+            st.plans[#st.plans + 1] = plan
+            ready[mode] = plan.load
+        end
+    end
+    if #st.plans == 0 then st.error = "nothing to translate here"; return st end
+    st.stored = stored and stored.mode
+    st.shown = shown_mode(ctx, st.target)
+    -- save, style and regenerate act on what's on screen, else the default mode, else what's saved
+    local default = resolve_mode(ctx, "")
+    st.current = st.shown or (default and ready[default] and default) or (st.stored and ready[st.stored] and st.stored)
+    st.current_ready = st.current and ready[st.current] or false
+    if st.current_ready then st.regenerate = make_plan(ctx, st.current, st.target, true) end
     local file = saved_path(ctx.path, st.target)
     st.can_save = file ~= nil
-    if file and st.cached and cache.exists(file) then
-        st.saved = cache.read_file(file) == cache.read_file(P.tr_ass) and "same" or "different"
+    if file and st.current_ready and cache.exists(file) then
+        st.saved = cache.read_file(file) == compose(ctx, st.current, st.target, sources, stored) and "same" or "different"
     end
     return st
 end
@@ -526,16 +715,19 @@ update_button()                                           -- uosc loaded before 
 
 mp.add_key_binding(nil, "menu", toggle_menu)
 mp.register_script_message("menu", toggle_menu)
-mp.register_script_message("save", function(lang, mode) save(lang or "", mode == "overwrite") end)
+mp.register_script_message("save", function(lang, how, mode) save(lang or "", how == "overwrite", mode) end)
 mp.register_script_message("toggle-progress", ui.toggle)
 mp.add_key_binding(nil, "generate", function() start(false, "") end)
 mp.add_key_binding(nil, "regenerate", function() start(true, "") end)
+mp.add_key_binding(nil, "generate-text", function() start(false, "", "text") end)
+mp.add_key_binding(nil, "generate-speech-signs", function() start(false, "", "speech+signs") end)
+mp.add_key_binding(nil, "generate-speech-text", function() start(false, "", "speech+text") end)
 mp.add_key_binding(nil, "cancel", cancel)
 mp.add_key_binding(nil, "toggle-progress", ui.toggle)
-mp.register_script_message("generate", function(lang) start(false, lang or "") end)
-mp.register_script_message("regenerate", function(lang) start(true, lang or "") end)
+mp.register_script_message("generate", function(lang, mode) start(false, lang or "", mode) end)
+mp.register_script_message("regenerate", function(lang, mode) start(true, lang or "", mode) end)
 mp.register_script_message("cancel", cancel)
-mp.register_script_message("rebuild-ass", function(lang) rebuild_ass(lang or "") end)
+mp.register_script_message("rebuild-ass", function(lang, mode) rebuild_ass(lang or "", mode) end)
 
 mp.register_event("file-loaded", function()
     if not opts.auto then return end

@@ -32,21 +32,47 @@ M.SCHEMA = {
     },
 }
 
-local function system_prompt(src, tgt)
+local INPUT = {
+    speech = "transcript of a video as numbered cues (automatic speech recognition, so it may contain mishearings) ",
+    text = "on-screen text of a video as numbered cues (read from the picture by OCR, so it may contain " ..
+        "misread characters) ",
+    ["speech+signs"] = "transcript of a video as numbered cues (automatic speech recognition, so it may contain " ..
+        "mishearings), together with signs and other text in the picture (read by OCR, so it may " ..
+        "contain misread characters) ",
+    ["speech+text"] = "transcript of a video as numbered cues (automatic speech recognition, so it may contain " ..
+        "mishearings), together with all on-screen text (read by OCR, so it may " ..
+        "contain misread characters) ",
+}
+
+local OCR_RULES = "- `kind` says where a cue comes from: \"speech\" is spoken; \"caption\" cues are captions burned into the picture; \"sign\" is any other text in " ..
+    "the picture: titles, signs, labels, messages. Line breaks are as laid out on screen. Keep signs short.\n" ..
+    "- Return an empty string for a caption or sign that needs no translation: text already in the target " ..
+    "language, brand names and logos, isolated names or numbers, unreadable fragments and OCR noise.\n"
+
+local MOVE = "- Words may move between ADJACENT cues when the target language's word order requires it, " ..
+    "but every cue must still carry its share of the line.\n"
+local MOVE_KINDS = "- Cues of different kinds are interleaved by time but are separate texts. When the target language's " ..
+    "word order requires it, words may move between consecutive cues of the SAME kind (ignoring other kinds in between), " ..
+    "but every cue must still carry its share of the line. Never move words between different kinds, or into or out of a sign.\n"
+
+local function system_prompt(src, tgt, mode, speech_done)
+    local ocr = mode ~= nil and mode ~= "speech"
     return table.concat({
         "You are a professional subtitle translator. You receive the complete, chronologically ordered ",
-        "transcript of a video as numbered cues (automatic speech recognition, so it may contain mishearings) ",
+        INPUT[mode] or INPUT.speech,
         "and translate it", src and (" from " .. langcodes.name(src)) or "", " into ", langcodes.name(tgt), ".\n\n",
         "Rules:\n",
         "- Return exactly one output cue for every input cue, with the same id, in the same order. ",
         "Never drop, merge, split or add ids.\n",
-        "- Words may move between ADJACENT cues when the target language's word order requires it, ",
-        "but every cue must still carry its share of the line.\n",
+        ocr and MOVE_KINDS or MOVE,
+        speech_done and "- The speech cues are already in " .. langcodes.name(tgt) ..
+            " and are there as context only: return an empty string for each of them.\n" or "",
         "- Read the whole transcript first and use it as context: who is speaking (the speaker field), ",
         "running references, relationships and register. `t` is the cue start time, given only so you ",
         "can notice pauses and scene changes.\n",
         "- Write natural, idiomatic, concise subtitles that are easy to read quickly; don't pad or explain.\n",
-        "- Silently fix obvious speech-recognition errors when context makes the intended words clear.\n",
+        ocr and OCR_RULES or "",
+        "- Silently fix obvious recognition errors when context makes the intended words clear.\n",
         "- Keep names consistent (fill the glossary first). Leave non-speech cues such as ♪ or [laughter] as they are.\n",
         "- Context cues (`context_before`), if present, are already translated: use them for continuity only, ",
         "do not output them.",
@@ -70,7 +96,8 @@ end
 --- Build the chat-completions body for translating `cues`.
 -- ctx: { src = "ja"|nil, tgt = "en", title = string|nil, glossary = {...}|nil,
 --        context_before = { {id,text,translation} }|nil, timing_hint = bool,
---        model, reasoning, max_output_tokens, encode = json encoder for the user message }
+--        mode = "speech"|"text"|"speech+signs"|"speech+text",
+--        speech_done = the speech is in the target language already (its cues are marked `done`), model, reasoning, max_output_tokens, encode = json encoder for the user message }
 function M.build_body(cues, ctx)
     local items = {}
     for _, c in ipairs(cues) do
@@ -79,7 +106,7 @@ function M.build_body(cues, ctx)
             it.t = hms(c.start)
             if c.speaker ~= nil then it.speaker = c.speaker end
         end
-        if c.kind and c.kind ~= "dialogue" then it.kind = c.kind end
+        if ctx.mode ~= nil and ctx.mode ~= "speech" then it.kind = c.kind or "speech" end
         items[#items + 1] = it
     end
     local input = {
@@ -95,7 +122,7 @@ function M.build_body(cues, ctx)
         stream = true,
         max_tokens = M.max_tokens(cues, ctx.max_output_tokens),
         messages = {
-            { role = "system", content = system_prompt(ctx.src, ctx.tgt) },
+            { role = "system", content = system_prompt(ctx.src, ctx.tgt, ctx.mode, ctx.speech_done) },
             { role = "user", content = ctx.encode and ctx.encode(input) or input },
         },
         response_format = { type = "json_schema",
@@ -107,6 +134,9 @@ function M.build_body(cues, ctx)
     end
     return body
 end
+
+--- On-screen text may be left out by the translator (logos, noise, already in the target language).
+function M.may_be_empty(cue) return cue.done or cue.kind == "caption" or cue.kind == "sign" end
 
 --- Validate a parsed model response against the input cues.
 -- Returns translations (id -> text), missing (array of ids), glossary
@@ -121,7 +151,7 @@ function M.validate(cues, result)
     local tr, missing = {}, {}
     for _, c in ipairs(cues) do
         local t = got[c.id]
-        if t == nil or (t:match("^%s*$") and not c.text:match("^%s*$")) then
+        if t == nil or (t:match("^%s*$") and not c.text:match("^%s*$") and not M.may_be_empty(c)) then
             missing[#missing + 1] = c.id
         else
             tr[c.id] = t

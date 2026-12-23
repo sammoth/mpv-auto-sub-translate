@@ -71,6 +71,7 @@ local function download_then(job, ctx, cont)
 end
 
 --- ctx: { input, map, duration, track_lang, opts, paths, force, tmp, segment_opts,
+--         allow_empty (no speech isn't an error),
 --         download = { ytdl, url, format, info_json?, size?, raw_args }? }
 -- cb(err, transcript, cues)
 function M.run(job, ctx, cb)
@@ -80,6 +81,7 @@ function M.run(job, ctx, cb)
         local tr = cache.read_json(P.transcript)
         if type(tr) == "table" and type(tr.words) == "table" then
             local cues = segment.build_cues(tr, ctx.segment_opts)
+            if #cues == 0 and not ctx.allow_empty then return job:fail("transcribe", "no speech detected") end
             if job:stage("download") then job:cached_stage("download") end
             job:cached_stage("audio", tr.duration and ui_fmt(tr.duration) or nil)
             job:cached_stage("transcribe", summary(tr, cues))
@@ -144,7 +146,7 @@ function M.run(job, ctx, cb)
         tr.chunks = n
         if ctx.duration and ctx.duration > 0 then tr.duration = ctx.duration end
         local cues = segment.build_cues(tr, ctx.segment_opts)
-        if #cues == 0 then return fail("transcribe", "no speech detected") end
+        if #cues == 0 and not ctx.allow_empty then return fail("transcribe", "no speech detected") end
         local ok, err = cache.write_json(P.transcript, tr)
         if not ok then msg.warn("could not cache transcript: " .. tostring(err)) end
         job:done_stage("transcribe", summary(tr, cues))

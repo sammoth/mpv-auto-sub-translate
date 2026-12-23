@@ -1,6 +1,9 @@
 -- Cache layout and filesystem helpers.
 --   <root>/<filekey>/meta.json
---   <root>/<filekey>/<source-id>/{transcript.json, cues.json, source.ass, tr.<lang>.json, tr.<lang>.ass}
+--   <root>/<filekey>/speech-*/transcript.json, ocr-*/ocr.jsonl     raw source data
+--   <root>/<filekey>/translation-*/<lang>.json                     the translation
+--   <root>/<filekey>/*/{source.ass, tr.<lang>.ass}                 renderings, per mode
+--   <root>/bin/                            compiled OCR helper
 --   <root>/tmp/<job-id>/...
 local mp = require "mp"
 local utils = require "mp.utils"

@@ -220,29 +220,197 @@ check(not ytdl.is_live(yinfo) and ytdl.is_live({ live_status = "is_live" }), "is
 local ra = ytdl.raw_option_args({ cookies = "/x/c.txt", ["no-check-certificates"] = "" })
 eq(table.concat(ra, " "), "--cookies /x/c.txt --no-check-certificates", "raw option args")
 
+-- on-screen text: invented Korean captions with the kinds of misreadings real OCR output has
+local ocrcues = require "ocrcues"
+local function read(name) local f = assert(io.open(root .. "/test/fixtures/" .. name)); local s = f:read("*a"); f:close(); return s end
+local samples, footer = ocrcues.parse(read("ko_captions_ocr.jsonl"), utils.parse_json)
+eq(footer and footer.language, "ko", "ocr footer")
+local ocr_cues = ocrcues.build(samples, { aspect = 16 / 9, duration = footer.duration })
+dump_cues("ko_captions_ocr", ocr_cues)
+local captions, by_text = {}, {}
+for _, c in ipairs(ocr_cues) do
+    if c.kind == "caption" then captions[#captions + 1] = c end
+    by_text[c.text] = (by_text[c.text] or 0) + 1
+end
+eq(#captions, 11, "ocr: one cue per caption")
+for i, c in ipairs(captions) do
+    check(c.end_ > c.start and (not captions[i + 1] or c.end_ <= captions[i + 1].start), "ocr: caption timing " .. i)
+end
+eq(by_text["조개를 줍다가 발견한 비밀 장소.jpg"], 1, "ocr: votes between flickering readings")
+eq(by_text["배가 고프지만 식당이 멀어서 조금만 더 걷기로 했어요"], 1, "ocr: caption split into pieces is one cue")
+eq(by_text["두 시간째 산책 중"], 1, "ocr: partial readings merged")
+eq(by_text["도착..."], 1, "ocr: fade-in garbage dropped")
+local title
+for _, c in ipairs(ocr_cues) do if c.text == "Summer trip" then title = c end end
+eq(title and title.kind, "sign", "ocr: title in mid-picture is a sign")
+local t0 = {}
+for _, c in ipairs(captions) do if c.text:find("^바람이") then t0 = c end end
+check(t0.start and math.abs(t0.start - 25.6) < 0.15, "ocr: start located between main samples")
+
+-- synthetic: two-line caption, logo, short clutter, digits
+local syn = {}
+for i = 0, 240 do
+    local t, l = i * 0.5, { { "LOGO TV", 1, 0.85, 0.05, 0.1, 0.05 } }
+    if t >= 10 and t <= 13 then
+        l[#l + 1] = { "first line here", 1, 0.3, 0.78, 0.4, 0.05 }
+        l[#l + 1] = { "and the second", 1, 0.35, 0.85, 0.3, 0.05 }
+    end
+    if t >= 20 and t <= 20.5 then l[#l + 1] = { "blink", 1, 0.1, 0.3, 0.1, 0.05 } end
+    if t >= 30 and t <= 35 then l[#l + 1] = { "12345", 1, 0.1, 0.3, 0.1, 0.05 } end
+    if t >= 40 and t <= 45 then l[#l + 1] = { "出口", 0.5, 0.1, 0.3, 0.1, 0.05 } end
+    syn[#syn + 1] = { t = t, l = l }
+end
+local sc = ocrcues.build(syn, { aspect = 16 / 9, duration = 120 })
+eq(#sc, 2, "ocr: logo, blink and digits dropped")
+eq(sc[1] and sc[1].text, "first line here\nand the second", "ocr: two-line caption is one cue")
+eq(sc[2] and sc[2].kind, "sign", "ocr: sign kept")
+eq(#ocrcues.build({}, {}), 0, "ocr: no samples")
+check(ocrcues.similarity("영상. mov", "영상.mov") == 1, "ocr: similarity ignores spacing")
+local _, no_footer = ocrcues.parse('{"t":1,"l":[]}\n', utils.parse_json)
+eq(no_footer, nil, "ocr: incomplete output has no footer")
+
+-- placement of on-screen text translations
+local box = { x = 0.4, y = 0.85, w = 0.2, h = 0.05 }
+local od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "caption", box = box } }, {})
+check(od:find(",Default,,0,0,0,,{\\an2\\pos(960,912)}hello", 1, true), "caption goes above the original")
+od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "caption", box = box } }, { caption_position = "cover" })
+check(od:find("\\p1}m 748 908 l 1172 908 1172 982 748 982{\\p0}", 1, true) and od:find("{\\an5\\pos(960,945)}hello", 1, true), "caption covers the original")
+od = ass.render({ { start = 0, end_ = 1, text = ("wide "):rep(8), kind = "caption", box = box } }, { caption_position = "cover" })
+check(tonumber(od:match("\\p1}m (%d+)")) < 500, "cover is as wide as a longer translation")
+od = ass.render({ { start = 0, end_ = 1, text = "a fairly long sign text", kind = "sign", box = { x = 0, y = 0.1, w = 0.05, h = 0.05 } } }, {})
+local sx, sy = od:match(",Sign,,0,0,0,,{\\an8\\pos%((%d+),(%d+)%)}")
+check(tonumber(sx or 0) > 200 and sy == "168", "sign goes below the original, inside the picture")
+od = ass.render({ { start = 0, end_ = 1, text = "", kind = "sign", box = box } }, { caption_position = "cover" })
+check(not od:find("Dialogue:", 1, true), "text the translator left out isn't shown")
+
+od = ass.render({ { start = 0, end_ = 2, text = "spoken" }, { start = 1, end_ = 3, text = "hello", kind = "caption", box = box },
+    { start = 4, end_ = 5, text = "later" } }, {})
+check(od:find("{\\an2\\pos(960,852)}spoken", 1, true), "speech goes above a caption shown at the same time")
+check(od:find(",,later", 1, true), "other speech stays at the bottom")
+for _, m in ipairs({ "speech+signs", "speech+text" }) do
+    local p = translate.build_body(ocr_cues, { tgt = "en", model = "m", mode = m, encode = utils.format_json }).messages[1].content
+    check(p:find("OCR", 1, true) and p:find("speech recognition", 1, true), "prompt describes both sources: " .. m)
+end
+
+-- translating on-screen text
+local ob = translate.build_body(ocr_cues, { tgt = "en", model = "m", mode = "text", encode = utils.format_json })
+check(ob.messages[1].content:find("OCR", 1, true) and not ob.messages[1].content:find("speech recognition", 1, true), "ocr prompt")
+eq(utils.parse_json(ob.messages[2].content).cues[1].kind, ocr_cues[1].kind, "kind is sent")
+check(not body.messages[1].content:find("OCR", 1, true), "speech prompt unchanged")
+local vt, vm = translate.validate({ { id = 1, text = "SPAR", kind = "sign" }, { id = 2, text = "hi" }, { id = 3, text = "x", kind = "sign" } },
+    { cues = { { id = 1, text = "" }, { id = 2, text = "" } } })
+eq(vt[1], "", "empty sign accepted"); eq(table.concat(vm, ","), "2,3", "empty speech and absent sign are missing")
+
+-- modes: one stored translation, extracted from or extended
+local modes = require "modes"
+local sp = modes.source("speech", { { start = 1, end_ = 2, text = "a", speaker = 0 }, { start = 5, end_ = 6, text = "b" } }, "ko")
+local tx = modes.source("text", { { start = 1, end_ = 2, text = "sign", kind = "sign" }, { start = 3, end_ = 4, text = "cap", kind = "caption" } }, "ko")
+local function texts(mode)
+    local t = {}
+    for i, c in ipairs(modes.combine(mode, { speech = sp, text = tx })) do eq(c.id, i, "combine numbers cues"); t[i] = c.key .. ":" .. c.text end
+    return table.concat(t, " ")
+end
+eq(texts("speech"), "s1:a s2:b", "combine speech")
+eq(texts("text"), "t1:sign t2:cap", "combine text")
+eq(texts("speech+signs"), "s1:a t1:sign s2:b", "combine speech+signs")
+eq(texts("speech+text"), "s1:a t1:sign t2:cap s2:b", "combine speech+text")
+check(sp.cues[1].id == nil, "combine doesn't change its input")
+
+local both = { speech = sp, text = tx }
+local function stored(mode, stale)
+    local fp = { speech = modes.has_speech(mode) and sp.fingerprint or nil, text = modes.has_text(mode) and tx.fingerprint or nil }
+    if stale then fp[stale] = "old" end
+    return { mode = mode, sources = fp }
+end
+local function mplan(mode, o)
+    o = o or {}
+    return modes.plan({ mode = mode, force = o.force, stored = o.stored, sources = o.sources or both,
+        usable = o.usable or function() return true end, same = o.same or function() return false end })
+end
+local function plan(mode, o)
+    local p = mplan(mode, o)
+    if p.load then return "load" end
+    return p.work .. (p.transcribe and " transcribe" or "") .. (p.read and " read" or "") .. (p.translate and " translate" or "")
+end
+for _, c in ipairs({
+    -- stored, requested, result
+    { "speech+text", "speech", "load" }, { "speech+text", "text", "load" }, { "speech+text", "speech+signs", "load" },
+    { "speech+signs", "speech", "load" }, { "speech", "speech", "load" }, { "text", "text", "load" },
+    { "speech+signs", "text", "speech+text translate" }, { "speech+signs", "speech+text", "speech+text translate" },
+    { "speech", "speech+signs", "speech+signs translate" }, { "speech", "text", "speech+text translate" },
+    { "speech", "speech+text", "speech+text translate" }, { "text", "speech", "speech+text translate" },
+    { "text", "speech+signs", "speech+text translate" },
+}) do eq(plan(c[2], { stored = stored(c[1]) }), c[3], "plan: have " .. c[1] .. ", want " .. c[2]) end
+eq(plan("speech", { sources = {} }), "speech transcribe translate", "plan: nothing cached")
+eq(plan("speech+text", { sources = {} }), "speech+text transcribe read translate", "plan: nothing cached, everything")
+eq(plan("speech", { stored = stored("text"), sources = { text = tx } }), "speech+text transcribe translate", "plan: text cached, speech wanted")
+eq(plan("speech", { stored = stored("speech+text"), force = true }), "speech+text transcribe translate", "plan: regenerate keeps the rest")
+eq(plan("text", { stored = stored("speech+text"), force = true }), "speech+text read translate", "plan: regenerate text")
+eq(plan("speech", { stored = stored("speech+text", "speech") }), "speech+text translate", "plan: transcript changed")
+eq(plan("text", { stored = stored("speech+text", "speech") }), "load", "plan: other source changed")
+eq(plan("speech", { same = function() return true end }), "speech", "plan: speech in the target language is free")
+eq(plan("speech", { stored = stored("text"), usable = function(m) return m == "speech" end }), "speech translate", "plan: union not usable here")
+
+-- prompt for mixed kinds
+local mixed = modes.combine("speech+text", both)
+local mb = translate.build_body(mixed, { tgt = "en", model = "m", mode = "speech+text", encode = utils.format_json })
+local mc = utils.parse_json(mb.messages[2].content).cues
+eq(mc[1].kind .. " " .. mc[2].kind .. " " .. mc[3].kind, "speech sign caption", "every cue has its kind")
+check(mb.messages[1].content:find("SAME kind", 1, true) and not mb.messages[1].content:find("ADJACENT", 1, true), "no moving words between kinds")
+check(body.messages[1].content:find("ADJACENT", 1, true) and not body.messages[1].content:find("SAME kind", 1, true), "speech-only prompt unchanged")
+check(not mb.messages[1].content:find("context only: return an empty", 1, true), "speech is translated")
+mb = translate.build_body(mixed, { tgt = "en", model = "m", mode = "speech+text", speech_done = true, encode = utils.format_json })
+check(mb.messages[1].content:find("already in English and are there as context only", 1, true), "speech as context only")
+local _, dm = translate.validate({ { id = 1, text = "hi", done = true } }, { cues = { { id = 1, text = "" } } })
+eq(#dm, 0, "empty context-only speech accepted")
+
 -- uosc menu
 local menu = require "menu"
-local function find_item(st, title)
-    st.target, st.target_name = "en", "English"
-    for _, it in ipairs(menu.build(st).items) do if it.title == title then return it end end
+local function find_in(items, title)
+    for _, it in ipairs(items or {}) do if it.title == title then return it end end
 end
-local SAVE, GENERATE, LOAD = "Save next to video", "Generate new subtitles", "Load existing subtitles"
-check(find_item({}, "No English subtitles generated yet"), "menu: status when nothing cached")
-check(find_item({}, GENERATE) and not find_item({}, LOAD), "menu: generate when nothing cached")
-check(find_item({ cached = true }, "English subtitles already generated"), "menu: status when cached")
-check(find_item({ cached = true }, LOAD) and not find_item({ cached = true }, GENERATE), "menu: load when cached")
-check(not find_item({}, SAVE) and not find_item({}, "Cancel"), "menu: no save/cancel when idle and uncached")
-check(not find_item({}, "Translate to…"), "menu: language list hidden")
-local here = { running = true, running_here = true }
-check(find_item(here, "Cancel") and find_item(here, "Generating subtitles…"), "menu: status and cancel while running")
-check(not find_item(here, GENERATE), "menu: no generate while running")
-check(find_item({ running = true }, GENERATE), "menu: generate while another file's job runs")
-check(not find_item({ running = true, running_here = true, cached = true }, "Regenerate from scratch"), "menu: no regenerate while running")
-eq(#find_item({ cached = true, can_save = true }, SAVE).value, 4, "menu: plain save doesn't overwrite")
-eq(find_item({ cached = true, can_save = true, saved = "different" }, SAVE).value[5], "overwrite", "menu: overwrite is explicit")
-eq(find_item({ cached = true, can_save = true, saved = "same" }, SAVE), nil, "menu: already saved")
-eq(find_item({ cached = true }, SAVE).selectable, false, "menu: can't save URLs")
-eq(find_item({ error = "nothing is playing" }, "nothing is playing").selectable, false, "menu: error state")
+local function build(st)
+    st.target, st.target_name = "en", "English"
+    return menu.build(st).items
+end
+local function titles(item)
+    local t = {}
+    for i, it in ipairs(item and item.items or {}) do t[i] = it.title end
+    return table.concat(t, " | ")
+end
+local m1 = build({ plans = { mplan("speech", { sources = {} }), mplan("speech+text", { sources = {} }) } })
+check(find_in(m1, "Nothing saved in English yet"), "menu: status when nothing saved")
+local item = find_in(m1, "Speech")
+eq(item.value, nil, "menu: a paid choice doesn't start right away")
+eq(item.hint, "paid…", "menu: paid is visible up front")
+eq(titles(item), "Upload the audio and transcribe it | Translate speech | Start", "menu: speech steps")
+eq(table.concat(find_in(item.items, "Start").value, " "), "script-message-to auto_sub_translate generate en speech", "menu: start command")
+eq(titles(find_in(m1, "Speech + on-screen text")), "Upload the audio and transcribe it | Read its text on this Mac | " ..
+    "Translate speech + on-screen text together | Start", "menu: speech+text steps")
+local m2 = build({ stored = "text", shown = "text", current = "text", current_ready = true, can_save = true,
+    plans = { mplan("speech", { stored = stored("text"), sources = { text = tx } }), mplan("text", { stored = stored("text") }) },
+    regenerate = mplan("text", { stored = stored("text"), force = true }) })
+check(find_in(m2, "Saved in English: on-screen text"), "menu: says what is saved")
+eq(titles(find_in(m2, "Speech")), "Upload the audio and transcribe it | Use the saved on-screen text | " ..
+    "Translate speech + on-screen text together | Replaces the saved on-screen text translation | " ..
+    "Shows only speech, saves all of it | Start", "menu: combining with what's saved is spelled out")
+eq(find_in(m2, "On-screen text").hint, "showing", "menu: marks what is showing")
+check(find_in(m2, "On-screen text").value and find_in(m2, "On-screen text").active, "menu: free choices load right away")
+eq(titles(find_in(m2, "Regenerate on-screen text from scratch")), "Read its text on this Mac | Translate on-screen text | " ..
+    "Replaces the saved on-screen text translation | Start", "menu: regenerate steps")
+local SAVE = "Save next to video"
+check(find_in(m2, SAVE).value[5] ~= "overwrite", "menu: plain save doesn't overwrite")
+local function saving(o)
+    o.stored, o.current, o.current_ready, o.plans = "speech", "speech", true, { mplan("speech", { stored = stored("speech") }) }
+    return build(o)
+end
+eq(find_in(saving({ can_save = true, saved = "different" }), SAVE).value[5], "overwrite", "menu: overwrite is explicit")
+eq(find_in(saving({ can_save = true, saved = "same" }), SAVE), nil, "menu: already saved")
+eq(find_in(saving({}), SAVE).selectable, false, "menu: can't save URLs")
+check(not find_in(m1, SAVE) and not find_in(m1, "Cancel"), "menu: no save/cancel when idle and nothing saved")
+local m3 = build({ running = true, running_here = true, plans = { mplan("speech", { sources = {} }) } })
+check(find_in(m3, "Cancel") and find_in(m3, "Generating subtitles…") and not find_in(m3, "Speech"), "menu: while running")
+eq(find_in(build({ error = "nothing is playing" }), "nothing is playing").selectable, false, "menu: error state")
 
 print(("%d passed, %d failed"):format(passes, failures))
 mp.command(failures == 0 and "quit 0" or "quit 1")

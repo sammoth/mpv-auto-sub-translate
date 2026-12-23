@@ -26,6 +26,7 @@ M.defaults = {
     hue_offset = 200,
     line_chars = 42,
     nospace = false,         -- target language written without spaces (CJK etc.)
+    caption_position = "above", -- translations of burned-in captions: "above" them or "cover" them
     title = nil,
 }
 
@@ -145,7 +146,7 @@ end
 
 local STYLE_KEYS = { "font", "font_size", "bold", "italic", "outline", "shadow", "outline_color", "back_color",
     "primary", "border_style", "spacing", "margin_h", "margin_v", "play_res_x", "blur", "speaker_colors",
-    "lightness", "saturation", "hue_offset", "wrap2" }
+    "lightness", "saturation", "hue_offset", "wrap2", "caption_position", "ocr2" }
 
 --- Short string identifying the visual style; stored in the file so stale renders can be detected.
 function M.style_signature(o)
@@ -163,7 +164,8 @@ function M.read_signature(doc)
 end
 
 --- Render cues to an ASS document.
--- cues: { start, end_, text, speaker?, kind? ("dialogue"|"sign"|"caption"), pos? {x,y} 0..1 }
+-- cues: { start, end_, text, speaker?, kind? ("dialogue"|"sign"|"caption"), pos? {x,y} 0..1,
+--         box? {x,y,w,h} 0..1: where the original text is in the picture }
 function M.render(cues, o)
     local opts = {}
     for k, v in pairs(M.defaults) do opts[k] = v end
@@ -215,20 +217,87 @@ function M.render(cues, o)
         if opts.nospace or tu.mostly_nospace(text) then return M.wrap(text, avail_units, true) end
         return text
     end
+
+    -- Estimated size of rendered text (a Latin letter is about half an em wide).
+    local function text_size(text, size)
+        local avail, widest, lines = play_res_x - 2 * opts.margin_h, 0, 0
+        for line in (text .. "\n"):gmatch("(.-)\n") do
+            local w = tu.width(line) * size * 0.5
+            widest, lines = math.max(widest, math.min(w, avail)), lines + math.max(1, math.ceil(w / avail))
+        end
+        return widest, lines * size
+    end
+    -- Place a translation next to (or over) the text it translates.
+    local function place(c, text)
+        local b, size = c.box, opts.font_size * (c.kind == "sign" and 0.8 or 1)
+        -- keep it inside the picture
+        local half = math.min(play_res_x / 2, text_size(text, size) / 2 + opts.margin_h)
+        local x = math.max(half, math.min(play_res_x - half, (b.x + b.w / 2) * play_res_x))
+        local top, bottom = b.y * 1080, (b.y + b.h) * 1080
+        local y, align
+        if c.kind == "caption" and opts.caption_position == "cover" then
+            y, align = (top + bottom) / 2, 5
+        elseif (c.kind == "caption" and top > size * 2.5) or bottom > 1080 * 0.8 then
+            y, align = top - 6, 2
+        else
+            y, align = bottom + 6, 8
+        end
+        return string.format("{\\an%d\\pos(%d,%d)}", align, math.floor(x + 0.5), math.floor(y + 0.5))
+    end
+    -- Opaque rectangle over the original caption, large enough for the translation as well.
+    local function cover(c, text)
+        local b, pad = c.box, 10
+        local w, h = text_size(text, opts.font_size)
+        local cx, cy = (b.x + b.w / 2) * play_res_x, (b.y + b.h / 2) * 1080
+        w, h = math.max(w, b.w * play_res_x) / 2 + 2 * pad, math.max(h, b.h * 1080) / 2 + pad
+        local x1, x2, y1, y2 = cx - w, cx + w, cy - h, cy + h
+        return string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H101010&\\p1}m %.0f %.0f l %.0f %.0f %.0f %.0f %.0f %.0f{\\p0}",
+            x1, y1, x2, y1, x2, y2, x1, y2)
+    end
+
+    -- Speech shown together with a burned-in caption goes above the caption and its translation.
+    local captions = {}
+    for _, c in ipairs(cues) do if c.kind == "caption" and c.box then captions[#captions + 1] = c end end
+    local first = 1
+    local function lift(c)
+        local y
+        while captions[first] and captions[first].end_ <= c.start - 60 do first = first + 1 end
+        for i = first, #captions do
+            local p = captions[i]
+            if p.start >= c.end_ then break end
+            if p.end_ > c.start then
+                local _, h = text_size(layout(p.text or ""), opts.font_size)
+                local top = p.box.y * 1080
+                if tu.trim(p.text or "") == "" then h = 0 end
+                if opts.caption_position == "cover" then top = math.min(top, (p.box.y + p.box.h / 2) * 1080 - h / 2) - 16
+                else top = top - 6 - h - (h > 0 and 6 or 0) end
+                y = math.min(y or top, top)
+            end
+        end
+        return y and y > opts.font_size and string.format("{\\an2\\pos(%d,%d)}", math.floor(play_res_x / 2 + 0.5), math.floor(y + 0.5)) or ""
+    end
+
     for _, c in ipairs(cues) do
         local text = c.text or ""
         if tu.trim(text) ~= "" then
             local style, prefix = "Default", blur
             if c.kind == "sign" or c.kind == "caption" then
-                style = "Sign"
-                if c.pos then
+                style = c.kind == "sign" and "Sign" or "Default"
+                if c.box then
+                    prefix = blur .. place(c, text)
+                    if c.kind == "caption" and opts.caption_position == "cover" then
+                        out[#out + 1] = string.format("Dialogue: 0,%s,%s,Default,,0,0,0,,%s",
+                            M.timestamp(c.start), M.timestamp(c.end_, true), cover(c, layout(text)))
+                    end
+                elseif c.pos then
                     prefix = blur .. string.format("{\\an5\\pos(%d,%d)}", math.floor(c.pos.x * play_res_x + 0.5),
                         math.floor(c.pos.y * 1080 + 0.5))
                 end
-            elseif c.speaker ~= nil and speakers[c.speaker] then
-                style = "S" .. c.speaker
+            else
+                if c.speaker ~= nil and speakers[c.speaker] then style = "S" .. c.speaker end
+                if #captions > 0 then prefix = blur .. lift(c) end
             end
-            out[#out + 1] = string.format("Dialogue: 0,%s,%s,%s,,0,0,0,,%s%s",
+            out[#out + 1] = string.format("Dialogue: 1,%s,%s,%s,,0,0,0,,%s%s",
                 M.timestamp(c.start), M.timestamp(c.end_, true), style, prefix,
                 M.escape(layout(text)))
         end

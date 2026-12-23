@@ -2,7 +2,8 @@
 --   mpv --vo=null --ao=null --pause --keep-open=always \
 --       --script=scripts/auto-sub-translate --script=test/e2e.lua FILE
 -- E2E_ACTIONS: comma-separated sequence run one after another, each waiting for the
--- previous job to finish: generate | regenerate | generate:<lang> | cancel_after:<secs>
+-- previous job to finish: generate | regenerate | generate:<lang>[:<mode>] | cancel_after:<secs>[:<mode>]
+--   | rebuild-ass:<lang>[:<mode>] | save:<lang>
 -- Prints the sub track list after each step and quits at the end.
 local msg = require "mp.msg"
 local actions = {}
@@ -33,10 +34,10 @@ next_action = function()
     local a = actions[i]
     if not a then print("E2E END"); mp.command("quit"); return end
     print(">> " .. a)
-    local cmd, arg = a:match("^([^:]+):?(.*)$")
+    local cmd, arg, mode = a:match("^([^:]+):?([^:]*):?(.*)$")
     if cmd == "cancel_after" then
         waiting = true
-        mp.commandv("script-message-to", "auto_sub_translate", "regenerate")
+        mp.commandv("script-message-to", "auto_sub_translate", "regenerate", "", mode)
         mp.add_timeout(tonumber(arg) or 2, function()
             mp.commandv("script-message-to", "auto_sub_translate", "cancel")
             mp.add_timeout(1, function() finished("cancel sent") end)
@@ -44,7 +45,8 @@ next_action = function()
         return
     end
     waiting = true
-    mp.commandv("script-message-to", "auto_sub_translate", cmd, arg)
+    mp.commandv("script-message-to", "auto_sub_translate", cmd, arg, mode)
+    if not cmd:match("generate$") then mp.add_timeout(1.5, function() finished(cmd .. " sent") end) end
 end
 
 mp.enable_messages("info")

@@ -112,11 +112,11 @@ end
 
 --- Download one format with yt-dlp.
 -- p: { ytdl, url, format, info_json (path to mpv's JSON, optional), out_dir, raw_args,
---      on_progress(bytes) }
+--      on_progress(bytes), prefix (of the file name, default "download.") }
 -- cb(err, file_path)
 function M.download(job, p, cb)
     local utils = require "mp.utils"
-    local prefix = "download."
+    local prefix = p.prefix or "download."
     local function attempt(use_info, done)
         local args = { p.ytdl, "--no-playlist", "--no-mtime", "--no-progress", "--no-simulate",
             "--print", "after_move:filepath", "-f", p.format or "ba/b",

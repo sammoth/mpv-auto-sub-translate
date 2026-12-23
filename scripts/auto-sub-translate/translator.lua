@@ -9,7 +9,7 @@ local ui_fmt = require("ui").fmt_time
 
 local M = {}
 
---- ctx: { cues, src, tgt, title, opts, tmp }
+--- ctx: { cues, src, tgt, title, mode, speech_done, opts, tmp }
 -- cb(err, translations (id->text), info { glossary, missing, model })
 function M.run(job, ctx, cb)
     local o = ctx.opts
@@ -23,7 +23,7 @@ function M.run(job, ctx, cb)
     job:update("translate", { done = 0, total = total, unit = "lines", note = "sending" })
 
     local function base_ctx()
-        return { src = ctx.src, tgt = ctx.tgt, title = ctx.title, model = o.translate_model,
+        return { src = ctx.src, tgt = ctx.tgt, title = ctx.title, mode = ctx.mode, speech_done = ctx.speech_done, model = o.translate_model,
             reasoning = o.translate_reasoning, timing_hint = o.include_timing_hint,
             max_output_tokens = o.max_output_tokens, encode = utils.format_json }
     end
