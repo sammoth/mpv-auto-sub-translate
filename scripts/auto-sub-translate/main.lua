@@ -65,6 +65,7 @@ local opts = {
     ocr_processes = 4,
     ocr_helper_path = "",    -- "" = build it with swiftc on first use
     ocr_caption_position = "above", -- above | cover
+    ocr_hide_repeats = true, -- with speech: leave out on-screen text that only repeats it
     progress_ui = "overlay",
     progress_position = "top-left",
     progress_top_padding = 0, -- extra space above the panel, in window pixels
@@ -323,13 +324,14 @@ local function stored_path(ctx, target)
     return utils.join_path(cache.source_dir(ctx.key, id), target .. ".json")
 end
 
---- Returns { mode, sources = { name -> fingerprint }, texts = { cue key -> text } } or nil.
+--- Returns { mode, sources = { name -> fingerprint }, texts = { cue key -> text },
+--   repeats = { cue key -> true if it only repeats the speech } } or nil.
 local function read_stored(ctx, target, sources)
     if not cache.schema_ok(ctx.key) then return nil end
     local t = cache.read_json(stored_path(ctx, target))
     if type(t) == "table" and modes.CONTENTS[t.mode or ""] and type(t.cues) == "table" and type(t.sources) == "table" then
-        t.texts = {}
-        for _, c in ipairs(t.cues) do t.texts[c.key] = c.text end
+        t.texts, t.repeats = {}, {}
+        for _, c in ipairs(t.cues) do t.texts[c.key], t.repeats[c.key] = c.text, c.repeats end
         return t
     end
     -- speech translations made by versions before modes existed
@@ -411,7 +413,7 @@ local function compose(ctx, mode, target, sources, stored)
     local lang = (modes.has_speech(mode) and sources.speech or sources.text).lang
     local cues = modes.combine(mode, sources)
     local original = ass.render(cues, ass_opts(lang, ctx.title .. " — transcript", ctx.aspect))
-    for _, c in ipairs(cues) do c.text = stored.texts[c.key] or c.text end
+    modes.fill(mode, cues, stored, opts.ocr_hide_repeats)
     return ass.render(cues, ass_opts(target, ctx.title, ctx.aspect)), original, lang
 end
 
@@ -526,14 +528,15 @@ local function start(force, lang, mode_arg)
         local saved = { schema = cache.SCHEMA, mode = work, target = target, sources = {}, cues = {},
             model = info.model, glossary = info.glossary, missing = info.missing, cost = job.cost, created = os.time() }
         for name, source in pairs(result) do saved.sources[name] = source.fingerprint end
-        local texts = {}
+        local texts, repeats = {}, {}
         for i, c in ipairs(cues) do
             texts[c.key] = translations[c.id] or c.text
-            saved.cues[i] = { key = c.key, text = texts[c.key] }
+            repeats[c.key] = info.repeats and info.repeats[c.id]
+            saved.cues[i] = { key = c.key, text = texts[c.key], repeats = repeats[c.key] }
         end
         local ok, werr = cache.write_json(store, saved)
         if not ok then return job:fail("translate", "could not write cache: " .. tostring(werr)) end
-        local doc = show(ctx, mode, target, result, { texts = texts }, is_current())
+        local doc = show(ctx, mode, target, result, { texts = texts, repeats = repeats }, is_current())
         save_next_to_file(ctx.path, target, doc)
         job:succeed(langcodes.name(target) .. " subtitles ready" .. (is_current() and "" or " (cached)"))
     end

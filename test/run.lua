@@ -364,6 +364,28 @@ check(mb.messages[1].content:find("already in English and are there as context o
 local _, dm = translate.validate({ { id = 1, text = "hi", done = true } }, { cues = { { id = 1, text = "" } } })
 eq(#dm, 0, "empty context-only speech accepted")
 
+-- on-screen text that only repeats the speech
+local function cue_schema(b) return b.response_format.json_schema.schema.properties.cues.items end
+check(mb.messages[1].content:find("repeats_speech", 1, true) and cue_schema(mb).properties.repeats_speech, "repeats are asked for with speech + text")
+eq(table.concat(cue_schema(mb).required, ","), "id,repeats_speech,text", "strict schema requires the flag")
+for name, b in pairs({ speech = body, text = ob }) do
+    check(not b.messages[1].content:find("repeats_speech", 1, true) and not cue_schema(b).properties.repeats_speech, "no repeats asked for: " .. name)
+end
+local rt, rm, _, rep = translate.validate(mixed, { cues = { { id = 1, text = "A", repeats_speech = true },
+    { id = 2, text = "SIGN", repeats_speech = false }, { id = 3, text = "CAP", repeats_speech = true }, { id = 4, text = "B", repeats_speech = false } } })
+eq(#rm, 0, "repeats aren't missing"); eq(rt[3], "CAP", "repeats keep their translation")
+check(rep[3] and not rep[1] and not rep[2] and not rep[4], "only on-screen text can be a repeat")
+local function filled(mode, hide, repeats)
+    local t, cues = {}, modes.combine(mode, both)
+    modes.fill(mode, cues, { texts = { s1 = "A", s2 = "B", t1 = "SIGN", t2 = "CAP" }, repeats = repeats }, hide)
+    for i, c in ipairs(cues) do t[i] = c.text end
+    return table.concat(t, "|")
+end
+eq(filled("speech+text", true, { t2 = true }), "A|SIGN||B", "repeats are hidden next to speech")
+eq(filled("speech+text", false, { t2 = true }), "A|SIGN|CAP|B", "repeats can be kept")
+eq(filled("text", true, { t2 = true }), "SIGN|CAP", "text mode shows everything")
+eq(filled("speech+text", true, nil), "A|SIGN|CAP|B", "older translations have no marks")
+
 -- uosc menu
 local menu = require "menu"
 local function find_in(items, title)

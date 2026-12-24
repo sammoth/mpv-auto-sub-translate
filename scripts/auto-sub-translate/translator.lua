@@ -10,12 +10,12 @@ local ui_fmt = require("ui").fmt_time
 local M = {}
 
 --- ctx: { cues, src, tgt, title, mode, speech_done, opts, tmp }
--- cb(err, translations (id->text), info { glossary, missing, model })
+-- cb(err, translations (id->text), info { glossary, missing, model, repeats (id->true) })
 function M.run(job, ctx, cb)
     local o = ctx.opts
     local cues = ctx.cues
     local total = #cues
-    local translations, glossary = {}, nil
+    local translations, repeats, glossary = {}, {}, nil
     local done_before = 0      -- cues completed in finished batches
     local seq = 0
     local stage_started = job:stage("translate").started
@@ -63,8 +63,9 @@ function M.run(job, ctx, cb)
             if err then return done_cb(err) end
             local result = utils.parse_json(content)
             if type(result) ~= "table" then return done_cb("model returned invalid JSON") end
-            local tr, missing, gl = translate.validate(batch, result)
+            local tr, missing, gl, rep = translate.validate(batch, result)
             for id, text in pairs(tr) do translations[id] = text end
+            for id in pairs(rep) do repeats[id] = true end
             if gl and #gl > 0 then
                 glossary = glossary or {}
                 local seen = {}
@@ -120,7 +121,7 @@ function M.run(job, ctx, cb)
             job:done_stage("translate", string.format("%d lines%s · %s", n_ok,
                 #missing > 0 and string.format(" (%d untranslated)", #missing) or "",
                 langcodes.name(ctx.tgt)))
-            cb(nil, translations, { glossary = glossary, missing = missing, model = o.translate_model })
+            cb(nil, translations, { glossary = glossary, missing = missing, model = o.translate_model, repeats = repeats })
         end
         if #all_missing == 0 then return final({}) end
         -- one repair pass for missing/empty cues, with preceding context

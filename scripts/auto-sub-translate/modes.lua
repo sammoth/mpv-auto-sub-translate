@@ -62,6 +62,13 @@ function M.combine(mode, sources)
     return all
 end
 
+--- Put the stored texts { texts = { key -> text }, repeats? = { key -> true } } into a mode's cues.
+-- hide_repeats: blank on-screen lines that only repeat the speech, if the mode shows the speech.
+function M.fill(mode, cues, stored, hide_repeats)
+    local hide = hide_repeats and M.has_speech(mode) and stored.repeats or {}
+    for _, c in ipairs(cues) do c.text = hide[c.key] and "" or stored.texts[c.key] or c.text end
+end
+
 --- Kinds of lines a stored translation { mode, sources = { name -> fingerprint } } is still valid for.
 function M.valid(stored, sources)
     local have = {}
