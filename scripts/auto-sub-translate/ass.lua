@@ -26,7 +26,7 @@ M.defaults = {
     hue_offset = 200,
     line_chars = 42,
     nospace = false,         -- target language written without spaces (CJK etc.)
-    caption_position = "cover", -- translations of burned-in captions: "above" them or "cover" them
+    caption_position = "cover", -- translations of on-screen text: "above" it or over it ("cover")
     advance = nil,           -- fn(char) -> width in units of the font size, or nil if unknown
     title = nil,
 }
@@ -132,22 +132,18 @@ local STYLE_FORMAT = "Format: Name, Fontname, Fontsize, PrimaryColour, Secondary
     "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, " ..
     "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
 
-local function style_line(name, o, primary, extra)
-    extra = extra or {}
+local function style_line(name, o, primary)
     local function num(x) return (string.format("%.2f", x):gsub("0+$", ""):gsub("%.$", "")) end
-    local italic = extra.italic
-    if italic == nil then italic = o.italic end
-    local margin_h = math.floor((extra.margin_h or o.margin_h) + 0.5)
-    return string.format("Style: %s,%s,%s,%s,%s,%s,%s,%d,%d,0,0,100,100,%s,0,%d,%s,%s,%d,%d,%d,%d,1",
-        name, (tostring(o.font):gsub(",", " ")), num(extra.size or o.font_size), primary, primary,
-        o.outline_color, o.back_color, o.bold and -1 or 0, italic and -1 or 0, num(o.spacing),
-        o.border_style, num(o.outline), num(o.shadow), extra.align or 2,
-        margin_h, margin_h, math.floor((extra.margin_v or o.margin_v) + 0.5))
+    local margin_h = math.floor(o.margin_h + 0.5)
+    return string.format("Style: %s,%s,%s,%s,%s,%s,%s,%d,%d,0,0,100,100,%s,0,%d,%s,%s,2,%d,%d,%d,1",
+        name, (tostring(o.font):gsub(",", " ")), num(o.font_size), primary, primary,
+        o.outline_color, o.back_color, o.bold and -1 or 0, o.italic and -1 or 0, num(o.spacing),
+        o.border_style, num(o.outline), num(o.shadow), margin_h, margin_h, math.floor(o.margin_v + 0.5))
 end
 
 local STYLE_KEYS = { "font", "font_size", "bold", "italic", "outline", "shadow", "outline_color", "back_color",
     "primary", "border_style", "spacing", "margin_h", "margin_v", "play_res_x", "blur", "speaker_colors",
-    "lightness", "saturation", "hue_offset", "wrap2", "caption_position", "ocr3" }
+    "lightness", "saturation", "hue_offset", "wrap2", "caption_position", "ocr5" }
 
 --- Short string identifying the visual style; stored in the file so stale renders can be detected.
 function M.style_signature(o)
@@ -165,8 +161,8 @@ function M.read_signature(doc)
 end
 
 --- Render cues to an ASS document.
--- cues: { start, end_, text, speaker?, kind? ("dialogue"|"sign"|"caption"), pos? {x,y} 0..1,
---         box? {x,y,w,h} 0..1: where the original text is in the picture }
+-- cues: { start, end_, text, speaker?, kind? }; speech, or if kind is "text":
+-- text in the picture, with box = {x,y,w,h} 0..1: where the original is
 function M.render(cues, o)
     local opts = {}
     for k, v in pairs(M.defaults) do opts[k] = v end
@@ -175,7 +171,7 @@ function M.render(cues, o)
     local speakers, maxs = {}, -1
     if opts.speaker_colors then
         for _, c in ipairs(cues) do
-            if c.speaker ~= nil and (c.kind == nil or c.kind == "dialogue") then
+            if c.speaker ~= nil and c.kind ~= "text" then
                 speakers[c.speaker] = true
                 if c.speaker > maxs then maxs = c.speaker end
             end
@@ -197,8 +193,6 @@ function M.render(cues, o)
         "[V4+ Styles]",
         STYLE_FORMAT,
         style_line("Default", opts, opts.primary),
-        style_line("Sign", opts, opts.primary,
-            { italic = true, size = opts.font_size * 0.8, align = 8, margin_v = opts.margin_v * 0.75 }),
     }
     for n = 0, maxs do
         if speakers[n] then
@@ -248,7 +242,7 @@ function M.render(cues, o)
     end
 
     -- Placement. Everything on screen is a rectangle { x1, y1, x2, y2, start, end_, owner }.
-    local GAP = 6
+    local GAP, EDGE = 6, 6 -- space between texts, and to the edge of the picture
     local function rect(c, x, y1, w, h)
         return { x1 = x - w / 2, x2 = x + w / 2, y1 = y1, y2 = y1 + h, start = c.start, end_ = c.end_, owner = c }
     end
@@ -285,59 +279,75 @@ function M.render(cues, o)
         return best, least
     end
 
-    -- First the text in the picture: originals and the translations that go with them.
-    local originals, captions, signs, placed = {}, {}, {}, {} -- placed: cue -> { prefix, cover? }
-    for _, c in ipairs(cues) do
-        -- the original of a caption is kept readable even if it has no translation; other text
-        -- without one (logos, noise) doesn't matter
-        if c.box and (c.kind == "caption" or tu.trim(c.text or "") ~= "") then
-            add(originals, rect(c, (c.box.x + c.box.w / 2) * play_res_x, c.box.y * 1080, c.box.w * play_res_x, c.box.h * 1080))
-        end
-    end
-    local function place(c)
-        local mine = c.kind == "sign" and signs or captions
-        local text, size = c.text or "", opts.font_size * (c.kind == "sign" and 0.8 or 1)
-        if tu.trim(text) == "" then return end
-        local w, h = text_size(layout(text), size)
-        if not c.box then
-            if c.pos then add(mine, rect(c, c.pos.x * play_res_x, c.pos.y * 1080 - h / 2, w, h)) end
-            return
-        end
-        local b = c.box
-        local half = math.min(play_res_x / 2, w / 2 + opts.margin_h) -- keep it inside the picture
+    -- First the translations of text in the picture, over ("cover") or above the originals. Where
+    -- texts are close together the translations would run into each other, as they are often larger
+    -- than the originals. They are all made smaller until they fit, and moved if that isn't enough.
+    -- Originals without a translation (repeating the speech, logos, noise) are ignored.
+    local over = opts.caption_position == "cover"
+    local texts, originals, usual, scales = {}, {}, {}, {}
+    local shown, placed = {}, {} -- translations on screen; cue -> override tags
+
+    -- The translation at a height (nil = its usual place), always inside the picture. Also returns the font size.
+    local function text_rect(c, scale, y)
+        local b, size = c.box, math.floor(opts.font_size * scale + 0.5)
+        local w, h = text_size(layout(c.text), size)
+        local half = math.min(play_res_x / 2, w / 2 + opts.margin_h)
         local x = math.max(half, math.min(play_res_x - half, (b.x + b.w / 2) * play_res_x))
-        local top, bottom = b.y * 1080, (b.y + b.h) * 1080
-        if c.kind == "caption" and opts.caption_position == "cover" then
-            -- opaque rectangle over the original, large enough for the translation as well
-            local y1, pad = math.max(0, math.min(1080 - h, (top + bottom - h) / 2)), 10
-            local r = rect(c, x, y1, w, h)
-            r.x1, r.x2 = math.min(r.x1, b.x * play_res_x) - 2 * pad, math.max(r.x2, (b.x + b.w) * play_res_x) + 2 * pad
-            r.y1, r.y2 = math.min(r.y1, top) - pad, math.max(r.y2, bottom) + pad
-            add(mine, r)
-            placed[c] = {
-                prefix = string.format("{\\an5\\pos(%d,%d)}", math.floor(x + 0.5), math.floor(y1 + h / 2 + 0.5)),
-                cover = string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H101010&\\p1}m %.0f %.0f l %.0f %.0f %.0f %.0f %.0f %.0f{\\p0}",
-                    r.x1, r.y1, r.x2, r.y1, r.x2, r.y2, r.x1, r.y2),
-            }
-            return
+        if not y then
+            if over then y = (b.y + b.h / 2) * 1080 - h / 2
+            else
+                y = b.y * 1080 - GAP - h
+                if y < EDGE then y = (b.y + b.h) * 1080 + GAP end -- no room above
+            end
         end
-        local above, below = rect(c, x, top - GAP - h, w, h), rect(c, x, bottom + GAP, w, h)
-        local blockers = during(c, originals)
-        for _, list in ipairs({ captions, signs }) do
-            for _, r in ipairs(during(c, list)) do blockers[#blockers + 1] = r end
-        end
-        local up = c.kind == "caption" or bottom > 1080 * 0.8
-        local r = choose(up and { above, below } or { below, above }, blockers)
-        add(mine, r)
-        placed[c] = { prefix = string.format("{\\an%d\\pos(%d,%d)}", r == above and 2 or 8, math.floor(x + 0.5),
-            math.floor((r == above and r.y2 or r.y1) + 0.5)) }
+        return rect(c, x, math.max(EDGE, math.min(1080 - EDGE - h, y)), w, h), size
     end
-    -- captions first: signs have more freedom to get out of the way
-    for _, c in ipairs(cues) do if c.kind == "caption" then place(c) end end
-    captions.first, originals.first = nil, nil
-    for _, c in ipairs(cues) do if c.kind == "sign" then place(c) end end
+    local function collide(p, q)
+        return p.x1 < q.x2 and q.x1 < p.x2 and p.y1 < q.y2 and q.y1 < p.y2
+    end
+
+    for _, c in ipairs(cues) do
+        if c.kind == "text" and tu.trim(c.text or "") ~= "" then
+            local b = c.box
+            texts[#texts + 1] = c
+            add(originals, rect(c, (b.x + b.w / 2) * play_res_x, b.y * 1080, b.w * play_res_x, b.h * 1080))
+            add(usual, (text_rect(c, 1)))
+        end
+    end
+    for _, c in ipairs(texts) do
+        for _, r in ipairs(during(c, usual)) do
+            local scale = 1
+            while scale > 0.6 and collide((text_rect(c, scale)), (text_rect(r.owner, scale))) do
+                scale = math.max(0.6, scale - 0.1)
+            end
+            -- both get the same size, whichever of them is looked at
+            scales[c] = math.min(scales[c] or 1, scale)
+            scales[r.owner] = math.min(scales[r.owner] or 1, scale)
+        end
+    end
+    for i, c in ipairs(texts) do
+        local scale = scales[c] or 1
+        local first, size = text_rect(c, scale)
+        local blockers = during(c, shown)
+        if not over then -- the originals stay visible, including its own
+            for _, r in ipairs(during(c, originals)) do blockers[#blockers + 1] = r end
+            blockers[#blockers + 1] = originals[i]
+        end
+        local h, moved = first.y2 - first.y1, {}
+        for _, b in ipairs(blockers) do
+            local gap = over and 0 or GAP
+            moved[#moved + 1] = (text_rect(c, scale, b.y1 - gap - h))
+            moved[#moved + 1] = (text_rect(c, scale, b.y2 + gap))
+        end
+        table.sort(moved, function(p, q) return math.abs(p.y1 - first.y1) < math.abs(q.y1 - first.y1) end)
+        table.insert(moved, 1, first)
+        local r = choose(moved, blockers)
+        add(shown, r)
+        placed[c] = string.format("{\\an5\\pos(%d,%d)%s}", math.floor((r.x1 + r.x2) / 2 + 0.5),
+            math.floor((r.y1 + r.y2) / 2 + 0.5), scale < 1 and "\\fs" .. size or "")
+    end
     local screen = {}
-    for _, list in ipairs({ originals, captions, signs }) do
+    for _, list in ipairs({ originals, shown }) do
         for _, r in ipairs(list) do add(screen, r) end
     end
     table.sort(screen, function(p, q) return p.start < q.start end)
@@ -395,18 +405,8 @@ function M.render(cues, o)
         local text = c.text or ""
         if tu.trim(text) ~= "" then
             local style, prefix = "Default", blur
-            if c.kind == "sign" or c.kind == "caption" then
-                style = c.kind == "sign" and "Sign" or "Default"
-                if placed[c] then
-                    prefix = blur .. placed[c].prefix
-                    if placed[c].cover then
-                        out[#out + 1] = string.format("Dialogue: 0,%s,%s,Default,,0,0,0,,%s",
-                            M.timestamp(c.start), M.timestamp(c.end_, true), placed[c].cover)
-                    end
-                elseif c.pos then
-                    prefix = blur .. string.format("{\\an5\\pos(%d,%d)}", math.floor(c.pos.x * play_res_x + 0.5),
-                        math.floor(c.pos.y * 1080 + 0.5))
-                end
+            if c.kind == "text" then
+                prefix = blur .. placed[c]
             else
                 if c.speaker ~= nil and speakers[c.speaker] then style = "S" .. c.speaker end
                 prefix = blur .. place_speech(c, layout(text))

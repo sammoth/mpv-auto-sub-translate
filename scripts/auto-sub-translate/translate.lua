@@ -16,7 +16,7 @@ local function schema(repeats)
     if repeats then
         cue.required = { "id", "repeats_speech", "text" }
         cue.properties.repeats_speech = { type = "boolean",
-            description = "True only for a caption or sign that just writes out what is being said. Always false for speech." }
+            description = "True only for on-screen text that just writes out what is being said. Always false for speech." }
     end
     return {
         type = "object",
@@ -45,20 +45,17 @@ local INPUT = {
     speech = "transcript of a video as numbered cues (automatic speech recognition, so it may contain mishearings) ",
     text = "on-screen text of a video as numbered cues (read from the picture by OCR, so it may contain " ..
         "misread characters) ",
-    ["speech+signs"] = "transcript of a video as numbered cues (automatic speech recognition, so it may contain " ..
-        "mishearings), together with signs and other text in the picture (read by OCR, so it may " ..
-        "contain misread characters) ",
     ["speech+text"] = "transcript of a video as numbered cues (automatic speech recognition, so it may contain " ..
         "mishearings), together with all on-screen text (read by OCR, so it may " ..
         "contain misread characters) ",
 }
 
-local OCR_RULES = "- `kind` says where a cue comes from: \"speech\" is spoken; \"caption\" cues are captions burned into the picture; \"sign\" is any other text in " ..
-    "the picture: titles, signs, labels, messages. Line breaks are as laid out on screen. Keep signs short.\n" ..
-    "- Return an empty string for a caption or sign that needs no translation: text already in the target " ..
+local OCR_RULES = "- `kind` says where a cue comes from: \"speech\" is spoken; \"text\" is text in the picture: burned-in captions, " ..
+    "titles, signs, labels, messages. Line breaks are as laid out on screen. Keep signs and labels short.\n" ..
+    "- Return an empty string for a text cue that needs no translation: text already in the target " ..
     "language, brand names and logos, isolated names or numbers, unreadable fragments and OCR noise.\n"
 
-local REPEAT_RULES = "- Set `repeats_speech` to true for a caption or sign that only writes out what is said in the speech cues around " ..
+local REPEAT_RULES = "- Set `repeats_speech` to true for a text cue that only writes out what is said in the speech cues around " ..
     "the same time (compare the source texts and `t`). It still counts if it is shortened or tidied up, covers only part of a " ..
     "speech cue or spans several, or differs by recognition errors. Set it to false if it adds anything of its own: comments, " ..
     "jokes, reactions, explanations, names or titles, sound descriptions, or speech missing from the speech cues. If unsure, use false. " ..
@@ -68,10 +65,11 @@ local MOVE = "- Words may move between ADJACENT cues when the target language's 
     "but every cue must still carry its share of the line.\n"
 local MOVE_KINDS = "- Cues of different kinds are interleaved by time but are separate texts. When the target language's " ..
     "word order requires it, words may move between consecutive cues of the SAME kind (ignoring other kinds in between), " ..
-    "but every cue must still carry its share of the line. Never move words between different kinds, or into or out of a sign.\n"
+    "but every cue must still carry its share of the line. Never move words between different kinds, or between text " ..
+    "cues that aren't parts of one continuing sentence (separate captions, titles, signs).\n"
 
 -- Can on-screen cues repeat speech cues in this mode?
-local function has_both(mode) return mode == "speech+signs" or mode == "speech+text" end
+local function has_both(mode) return mode == "speech+text" end
 
 local function system_prompt(src, tgt, mode, speech_done)
     local ocr = mode ~= nil and mode ~= "speech"
@@ -115,7 +113,7 @@ end
 --- Build the chat-completions body for translating `cues`.
 -- ctx: { src = "ja"|nil, tgt = "en", title = string|nil, glossary = {...}|nil,
 --        context_before = { {id,text,translation} }|nil, timing_hint = bool,
---        mode = "speech"|"text"|"speech+signs"|"speech+text",
+--        mode = "speech"|"text"|"speech+text",
 --        speech_done = the speech is in the target language already (its cues are marked `done`), model, reasoning, max_output_tokens, encode = json encoder for the user message }
 function M.build_body(cues, ctx)
     local items = {}
@@ -155,7 +153,7 @@ function M.build_body(cues, ctx)
 end
 
 --- On-screen text may be left out by the translator (logos, noise, already in the target language).
-function M.may_be_empty(cue) return cue.done or cue.kind == "caption" or cue.kind == "sign" end
+function M.may_be_empty(cue) return cue.done or cue.kind == "text" end
 
 --- Validate a parsed model response against the input cues.
 -- Returns translations (id -> text), missing (array of ids), glossary,
@@ -177,7 +175,7 @@ function M.validate(cues, result)
             missing[#missing + 1] = c.id
         else
             tr[c.id] = t
-            if flagged[c.id] and (c.kind == "caption" or c.kind == "sign") then repeats[c.id] = true end
+            if flagged[c.id] and c.kind == "text" then repeats[c.id] = true end
         end
     end
     local glossary = type(result) == "table" and type(result.glossary) == "table" and result.glossary or nil

@@ -2,8 +2,8 @@
 -- (via OpenRouter) and/or read on-screen text with Apple's Vision framework,
 -- then translate it with an LLM into a styled ASS subtitle.
 --
--- What gets translated is the mode: "speech", "text" (all on-screen text: captions
--- and signs), "speech+signs" (no captions) or "speech+text" (everything).
+-- What gets translated is the mode: "speech", "text" (on-screen text: captions,
+-- titles, signs) or "speech+text".
 --
 -- Commands (bind in input.conf):
 --   script-binding auto_sub_translate/generate      load cached subs or generate them
@@ -41,7 +41,7 @@ local ytdl = require "ytdl"
 local opts = {
     auto = false,
     target_lang = "en",
-    mode = "speech",         -- speech | text | speech+signs | speech+text
+    mode = "speech",         -- speech | text | speech+text
     transcribe_model = "microsoft/mai-transcribe-2.5",
     translate_model = "google/gemini-helium",
     translate_reasoning = "minimal",
@@ -147,12 +147,12 @@ end
 local measure_overlay
 local advances = {} -- style -> { char -> width in units of the font size, or false }
 local function advance_fn(s)
-    local style = string.format("{\\an7\\pos(0,0)\\q2\\bord0\\shad0\\blur0\\fsp0\\fn%s\\fs100\\b%d\\i%d}",
+    local style = string.format("{\\an7\\pos(0,0)\\q2\\bord0\\shad0\\blur0\\fsp0\\fn%s\\b%d\\i%d",
         s.font, s.bold and 1 or 0, s.italic and 1 or 0)
     advances[style] = advances[style] or {}
     local known = advances[style]
-    local function width(text)
-        measure_overlay.data = style .. text
+    local function width(text, size)
+        measure_overlay.data = string.format("%s\\fs%.2f}%s", style, size, text)
         local r = measure_overlay:update()
         return r and r.x0 and r.x1 and r.x1 > r.x0 and r.x1 - r.x0
     end
@@ -163,12 +163,17 @@ local function advance_fn(s)
                 if not measure_overlay then
                     measure_overlay = mp.create_osd_overlay("ass-events")
                     measure_overlay.hidden, measure_overlay.compute_bounds = true, true
-                    measure_overlay.res_x, measure_overlay.res_y = 8000, 1080
                 end
+                -- Bounds are cut off at the edges of the window and distorted if the canvas has
+                -- another shape, so match the window and keep the text (under 18 em) inside it.
+                local ww, wh = mp.get_osd_size()
+                local res_x = ww and wh and ww > 0 and wh > 0 and 1080 * ww / wh or 1920
+                measure_overlay.res_x, measure_overlay.res_y = math.floor(res_x + 0.5), 1080
+                local size = math.min(100, res_x / 18)
                 -- the difference leaves out the space around the outermost characters
-                local a, b = width("x" .. ch:rep(5) .. "x"), width("x" .. ch:rep(25) .. "x")
+                local a, b = width("x" .. ch:rep(2) .. "x", size), width("x" .. ch:rep(12) .. "x", size)
                 measure_overlay:remove()
-                if a and b and b >= a then known[ch] = (b - a) / 20 / 100 end
+                if a and b and b >= a then known[ch] = (b - a) / 10 / size end
             end
         end
         return known[ch] or nil
@@ -581,7 +586,7 @@ local function start(force, lang, mode_arg)
         local cues = modes.combine(work, result)
         if #cues == 0 then
             return job:fail(paths.text and "ocr" or "transcribe",
-                work == "text" and "no signs or captions found" or "no speech, signs or captions found")
+                work == "text" and "no on-screen text found" or "no speech or on-screen text found")
         end
         local src = (result.speech or result.text).lang
         job.header = string.format("%s → %s · %s", src or "?", target, modes.NAMES[work])
@@ -756,7 +761,6 @@ mp.register_script_message("toggle-progress", ui.toggle)
 mp.add_key_binding(nil, "generate", function() start(false, "") end)
 mp.add_key_binding(nil, "regenerate", function() start(true, "") end)
 mp.add_key_binding(nil, "generate-text", function() start(false, "", "text") end)
-mp.add_key_binding(nil, "generate-speech-signs", function() start(false, "", "speech+signs") end)
 mp.add_key_binding(nil, "generate-speech-text", function() start(false, "", "speech+text") end)
 mp.add_key_binding(nil, "cancel", cancel)
 mp.add_key_binding(nil, "toggle-progress", ui.toggle)

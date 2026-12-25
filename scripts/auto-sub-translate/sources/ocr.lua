@@ -44,9 +44,7 @@ function M.cues(obs, aspect)
 end
 
 local function summary(obs, cues)
-    local signs = 0
-    for _, c in ipairs(cues) do if c.kind == "sign" then signs = signs + 1 end end
-    return string.format("%d captions · %d signs%s", #cues - signs, signs,
+    return string.format("%d text%s%s", #cues, #cues == 1 and "" or "s",
         obs.language and (" · " .. langcodes.name(obs.language)) or "")
 end
 

@@ -1,26 +1,24 @@
--- What the modes contain, and how one stored translation per file serves all of them:
--- lines are always translated together with everything else known about the file, and
--- modes with fewer kinds of lines are extracted from that. Pure module (no mp.*).
+-- The modes (speech, on-screen text, or both), and how one stored translation per file serves
+-- all of them: lines are always translated together with everything else known about the file,
+-- and a mode with fewer lines is extracted from that. Pure module (no mp.*).
 local hash = require "hash"
 
 local M = {}
 
-M.LIST = { "speech", "text", "speech+signs", "speech+text" } -- fewest kinds of lines first
-M.NAMES = { speech = "speech", text = "signs + captions", ["speech+signs"] = "speech + signs",
-    ["speech+text"] = "speech + signs + captions" }
-M.CONTENTS = {
+M.LIST = { "speech", "text", "speech+text" } -- smallest first
+M.NAMES = { speech = "speech", text = "on-screen text", ["speech+text"] = "speech + on-screen text" }
+M.CONTENTS = { -- the sources of each mode
     ["speech"] = { speech = true },
-    ["text"] = { sign = true, caption = true },
-    ["speech+signs"] = { speech = true, sign = true },
-    ["speech+text"] = { speech = true, sign = true, caption = true },
+    ["text"] = { text = true },
+    ["speech+text"] = { speech = true, text = true },
 }
 
 function M.has_speech(mode) return M.CONTENTS[mode].speech == true end
-function M.has_text(mode) return M.CONTENTS[mode].sign == true end
+function M.has_text(mode) return M.CONTENTS[mode].text == true end
 
---- True if a set of line kinds has everything the mode needs.
+--- True if a set of sources has everything the mode needs.
 function M.covers(have, mode)
-    for kind in pairs(M.CONTENTS[mode]) do if not have[kind] then return false end end
+    for name in pairs(M.CONTENTS[mode]) do if not have[name] then return false end end
     return true
 end
 
@@ -37,7 +35,7 @@ function M.source(name, cues, lang)
     local parts = {}
     for i, c in ipairs(cues) do
         c.key = name:sub(1, 1) .. i
-        parts[i] = string.format("%.2f|%.2f|%s|%s", c.start, c.end_, c.kind or "", c.text)
+        parts[i] = string.format("%.2f|%.2f|%s", c.start, c.end_, c.text)
     end
     return { cues = cues, lang = lang, fingerprint = hash.fnv64(table.concat(parts, "\n")) }
 end
@@ -46,12 +44,10 @@ end
 function M.combine(mode, sources)
     local all = {}
     for _, name in ipairs({ "speech", "text" }) do
-        for _, c in ipairs(sources[name] and sources[name].cues or {}) do
-            if M.CONTENTS[mode][c.kind or "speech"] then
-                local copy = { order = #all }
-                for k, v in pairs(c) do copy[k] = v end
-                all[#all + 1] = copy
-            end
+        for _, c in ipairs(M.CONTENTS[mode][name] and sources[name] and sources[name].cues or {}) do
+            local copy = { order = #all }
+            for k, v in pairs(c) do copy[k] = v end
+            all[#all + 1] = copy
         end
     end
     table.sort(all, function(a, b)
@@ -69,12 +65,11 @@ function M.fill(mode, cues, stored, hide_repeats)
     for _, c in ipairs(cues) do c.text = hide[c.key] and "" or stored.texts[c.key] or c.text end
 end
 
---- Kinds of lines a stored translation { mode, sources = { name -> fingerprint } } is still valid for.
+--- The sources a stored translation { mode, sources = { name -> fingerprint } } is still valid for.
 function M.valid(stored, sources)
     local have = {}
-    for kind in pairs(stored and M.CONTENTS[stored.mode] or {}) do
-        local name = kind == "speech" and "speech" or "text"
-        if sources[name] and stored.sources[name] == sources[name].fingerprint then have[kind] = true end
+    for name in pairs(stored and M.CONTENTS[stored.mode] or {}) do
+        if sources[name] and stored.sources[name] == sources[name].fingerprint then have[name] = true end
     end
     return have
 end

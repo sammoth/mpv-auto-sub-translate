@@ -23,8 +23,8 @@ local function steps(st, plan, action)
     end
     if modes.has_text(plan.work) then
         if plan.read then
-            add(line((st.online and "Download the video and read" or "Read") .. " its signs + captions on this Mac", "free", "document_scanner"))
-        else add(line("Use the saved signs + captions", "free", "check")) end
+            add(line((st.online and "Download the video and read" or "Read") .. " its text on this Mac", "free", "document_scanner"))
+        else add(line("Use the saved on-screen text", "free", "check")) end
     end
     if plan.translate then
         local note = plan.work == "speech" and plan.transcribe and "paid, unless already " .. st.target_name or "paid"

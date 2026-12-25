@@ -1,6 +1,6 @@
 -- Builds subtitle cues from on-screen text observations (helper/vision-ocr.swift):
--- follows each piece of text across frames, votes on its best reading, drops
--- clutter, and tells burned-in captions from signs. Pure module (no mp.*).
+-- follows each piece of text across frames, votes on its best reading and drops
+-- clutter. Pure module (no mp.*).
 local tu = require "textutil"
 
 local M = {}
@@ -9,9 +9,8 @@ M.defaults = {
     min_conf = 0.3,           -- ignore single readings below this
     max_gap = 1.25,           -- text may go unread this long (s) and still be the same cue
     min_similarity = 0.6,     -- two readings this alike are the same text
-    caption_min_duration = 0.4,
-    sign_min_duration = 1.0,
-    sign_min_height = 0.03,   -- of the picture height; smaller scene text is clutter
+    min_duration = 0.8,       -- shorter text can't be read, and is mostly clutter
+    min_height = 0.025,       -- of the picture's short side; smaller text is clutter
     watermark_min = 60,       -- text on screen at least this long in total (s) ...
     watermark_share = 0.25,   -- ... and for this share of the video is a logo, not a cue
 }
@@ -126,7 +125,7 @@ local function track(samples, aspect, o)
                     end
                 end
                 if not best then
-                    best = { first = s.t, start = (prev_t + s.t) / 2, n = 0, readings = {}, xs = {}, ys = {}, top_score = 0 }
+                    best = { first = s.t, start = (prev_t + s.t) / 2, n = 0, readings = {}, top_score = 0 }
                     active[#active + 1] = best
                 end
                 taken[best] = true
@@ -140,7 +139,6 @@ local function track(samples, aspect, o)
                 best.last, best.end_ = s.t, (s.t + next_t) / 2
                 best.n = best.n + 1
                 best.conf = math.max(best.conf or 0, l.conf)
-                best.xs[best.n], best.ys[best.n] = cx, cy
             end
         end
     end
@@ -153,12 +151,6 @@ local function track(samples, aspect, o)
             return median(v)
         end
         t.box = { x = mid("x"), y = mid("y"), w = mid("w"), h = mid("h") }
-        local mx, my, still = median({ unpack(t.xs) }), median({ unpack(t.ys) }), 0
-        for i = 1, t.n do
-            -- a caption's centre can shift when an end of it is misread, its height can't
-            if math.abs(t.ys[i] - my) < 0.015 and math.abs(t.xs[i] - mx) < 0.08 then still = still + 1 end
-        end
-        t.static = still / t.n >= 0.8
     end
     return finished
 end
@@ -169,14 +161,9 @@ local function letters(text)
     return n
 end
 
-local function is_caption(t)
-    local cx, cy = centre(t.box)
-    return t.static and math.abs(cx - 0.5) < 0.08 and cy > 0.7 and t.box.h < 0.12
-end
-
 --- samples: { { t, l = { {text, conf, x, y, w, h}, ... } }, ... } ordered by time.
 -- ctx: { aspect, duration, + overrides of M.defaults }
--- Returns cues { id, start, end_, text, kind = "caption"|"sign", box = {x,y,w,h} } ordered by time.
+-- Returns cues { id, start, end_, text, kind = "text", box = {x,y,w,h} } ordered by time.
 function M.build(samples, ctx)
     local o = setmetatable(ctx or {}, { __index = M.defaults })
     local aspect = o.aspect or 16 / 9
@@ -193,14 +180,12 @@ function M.build(samples, ctx)
 
     local kept = {}
     for _, t in ipairs(tracks) do
-        local caption = is_caption(t)
         local length, total = t.last - t.first, totals[place(t)]
         local ok = t.n >= 3 and t.conf >= 0.5 and letters(t.top) >= 2
+            and length >= o.min_duration and t.box.h / math.min(1, aspect) >= o.min_height
             and not (total >= o.watermark_min and total >= duration * o.watermark_share)
-        if caption then ok = ok and length >= o.caption_min_duration
-        else ok = ok and length >= o.sign_min_duration and t.box.h >= o.sign_min_height end
         if ok then
-            kept[#kept + 1] = { start = t.start, end_ = t.end_, text = t.top, kind = caption and "caption" or "sign",
+            kept[#kept + 1] = { start = t.start, end_ = t.end_, text = t.top, kind = "text",
                 box = t.box, line_h = t.box.h }
         end
     end
@@ -219,7 +204,7 @@ function M.build(samples, ctx)
             local h = math.min(p.line_h, c.line_h)
             local xo = math.min(p.box.x + p.box.w, c.box.x + c.box.w) - math.max(p.box.x, c.box.x)
             local gap = c.box.y - (p.box.y + p.box.h)
-            if p.kind == c.kind and overlap > span * 0.7 and math.max(p.line_h, c.line_h) < h * 1.6
+            if overlap > span * 0.7 and math.max(p.line_h, c.line_h) < h * 1.6
                 and gap > -h * 0.5 and gap < h and xo > math.min(p.box.w, c.box.w) * 0.5 then into = p; break end
         end
         if into then

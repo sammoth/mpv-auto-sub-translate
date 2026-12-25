@@ -79,12 +79,12 @@ check(c0 ~= c1, "speaker colours differ")
 check(c0:match("^&H00%x%x%x%x%x%x$"), "ass colour format " .. c0)
 local pdoc = ass.render({
     { start = 0, end_ = 1, text = "hi" },
-    { start = 1, end_ = 2, text = "sign", kind = "sign", pos = { x = 0.5, y = 0.25 } },
+    { start = 1, end_ = 2, text = "sign", kind = "text", box = { x = 0.4, y = 0.2, w = 0.2, h = 0.1 } },
 }, { play_res_x = 608, margin_h = 30 })
 check(pdoc:find("PlayResX: 608\n", 1, true), "portrait PlayResX")
 check(pdoc:find("PlayResY: 1080\n", 1, true), "portrait PlayResY")
 check(pdoc:find(",30,30,55,1\n", 1, true), "margin_h in style")
-check(pdoc:find("{\\an5\\pos(304,270)}sign", 1, true), "sign pos uses PlayResX")
+check(pdoc:find("{\\an5\\pos(304,270)}sign", 1, true), "text position uses PlayResX")
 check(ass.style_signature({ play_res_x = 608 }) ~= ass.style_signature({ play_res_x = 1920 }), "signature tracks play_res_x")
 check(ass.style_signature({ margin_h = 30 }) ~= ass.style_signature({ margin_h = 80 }), "signature tracks margin_h")
 
@@ -227,9 +227,10 @@ local samples, footer = ocrcues.parse(read("ko_captions_ocr.jsonl"), utils.parse
 eq(footer and footer.language, "ko", "ocr footer")
 local ocr_cues = ocrcues.build(samples, { aspect = 16 / 9, duration = footer.duration })
 dump_cues("ko_captions_ocr", ocr_cues)
-local captions, by_text = {}, {}
+local captions, title, by_text = {}, nil, {}
 for _, c in ipairs(ocr_cues) do
-    if c.kind == "caption" then captions[#captions + 1] = c end
+    eq(c.kind, "text", "ocr: kind")
+    if c.text == "Summer trip" then title = c elseif c.text ~= "CAFE MIRA" then captions[#captions + 1] = c end
     by_text[c.text] = (by_text[c.text] or 0) + 1
 end
 eq(#captions, 11, "ocr: one cue per caption")
@@ -240,9 +241,7 @@ eq(by_text["조개를 줍다가 발견한 비밀 장소.jpg"], 1, "ocr: votes be
 eq(by_text["배가 고프지만 식당이 멀어서 조금만 더 걷기로 했어요"], 1, "ocr: caption split into pieces is one cue")
 eq(by_text["두 시간째 산책 중"], 1, "ocr: partial readings merged")
 eq(by_text["도착..."], 1, "ocr: fade-in garbage dropped")
-local title
-for _, c in ipairs(ocr_cues) do if c.text == "Summer trip" then title = c end end
-eq(title and title.kind, "sign", "ocr: title in mid-picture is a sign")
+check(title and by_text["CAFE MIRA"], "ocr: title in mid-picture and sign are kept")
 local t0 = {}
 for _, c in ipairs(captions) do if c.text:find("^바람이") then t0 = c end end
 check(t0.start and math.abs(t0.start - 25.6) < 0.15, "ocr: start located between main samples")
@@ -263,7 +262,7 @@ end
 local sc = ocrcues.build(syn, { aspect = 16 / 9, duration = 120 })
 eq(#sc, 2, "ocr: logo, blink and digits dropped")
 eq(sc[1] and sc[1].text, "first line here\nand the second", "ocr: two-line caption is one cue")
-eq(sc[2] and sc[2].kind, "sign", "ocr: sign kept")
+eq(sc[2] and sc[2].text, "出口", "ocr: sign kept")
 eq(#ocrcues.build({}, {}), 0, "ocr: no samples")
 check(ocrcues.similarity("영상. mov", "영상.mov") == 1, "ocr: similarity ignores spacing")
 local _, no_footer = ocrcues.parse('{"t":1,"l":[]}\n', utils.parse_json)
@@ -271,19 +270,27 @@ eq(no_footer, nil, "ocr: incomplete output has no footer")
 
 -- placement of on-screen text translations
 local box = { x = 0.4, y = 0.85, w = 0.2, h = 0.05 }
-local od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "caption", box = box } }, { caption_position = "above" })
-check(od:find(",Default,,0,0,0,,{\\an2\\pos(960,912)}hello", 1, true), "caption goes above the original")
-od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "caption", box = box } }, { caption_position = "cover" })
-check(od:find("\\p1}m 748 908 l 1172 908 1172 982 748 982{\\p0}", 1, true) and od:find("{\\an5\\pos(960,945)}hello", 1, true), "caption covers the original")
-od = ass.render({ { start = 0, end_ = 1, text = ("wide "):rep(8), kind = "caption", box = box } }, { caption_position = "cover" })
-check(tonumber(od:match("\\p1}m (%d+)")) < 500, "cover is as wide as a longer translation")
-od = ass.render({ { start = 0, end_ = 1, text = "a fairly long sign text", kind = "sign", box = { x = 0, y = 0.1, w = 0.05, h = 0.05 } } }, {})
-local sx, sy = od:match(",Sign,,0,0,0,,{\\an8\\pos%((%d+),(%d+)%)}")
-check(tonumber(sx or 0) > 200 and sy == "168", "sign goes below the original, inside the picture")
-od = ass.render({ { start = 0, end_ = 1, text = "", kind = "sign", box = box } }, { caption_position = "cover" })
+local od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "text", box = box } }, { caption_position = "above" })
+check(od:find(",Default,,0,0,0,,{\\an5\\pos(960,885)}hello", 1, true), "caption goes above the original")
+od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "text", box = box } }, { caption_position = "cover" })
+check(od:find("{\\an5\\pos(960,945)}hello", 1, true) and not od:find("\\p1", 1, true), "caption goes over the original, without a box")
+for _, position in ipairs({ "above", "cover" }) do
+    for _, y in ipairs({ 0, 0.01, 0.03, 0.5, 0.97 }) do
+        od = ass.render({ { start = 0, end_ = 1, text = "a fairly long sign text", kind = "text", box = { x = 0, y = y, w = 0.05, h = 0.03 } } },
+            { caption_position = position })
+        local sx, sy = od:match("{\\an5\\pos%((%d+),(%d+)%)}")
+        sx, sy = tonumber(sx), tonumber(sy)
+        check(sx > 300 and sy - 27 >= 0 and sy + 27 <= 1080, "text stays inside the picture: " .. position .. " " .. y .. " -> " .. sy)
+        if position == "above" then
+            check(sy + 27 <= y * 1080 or sy - 27 >= (y + 0.03) * 1080, "above: the original stays visible: " .. y .. " -> " .. sy)
+            check(y < 0.05 or sy < y * 1080, "above: only goes below if there's no room above: " .. y)
+        end
+    end
+end
+od = ass.render({ { start = 0, end_ = 1, text = "", kind = "text", box = box } }, { caption_position = "cover" })
 check(not od:find("Dialogue:", 1, true), "text the translator left out isn't shown")
 
-od = ass.render({ { start = 0, end_ = 2, text = "spoken" }, { start = 1, end_ = 3, text = "hello", kind = "caption", box = box },
+od = ass.render({ { start = 0, end_ = 2, text = "spoken" }, { start = 1, end_ = 3, text = "hello", kind = "text", box = box },
     { start = 4, end_ = 5, text = "later" } }, { caption_position = "above" })
 check(od:find("{\\an2\\pos(960,1032)}spoken", 1, true), "speech goes below a caption if it fits")
 check(od:find(",,later", 1, true), "other speech stays at the bottom")
@@ -295,35 +302,59 @@ do -- where speech goes: { y (nil = the normal place), whole document }
         return tonumber(doc:match("\\an2\\pos%(%d+,(%d+)%)}spoken")), doc
     end
     local function at(kind, x, y, w, h, text) return { kind = kind, text = text or "hello", box = { x = x, y = y, w = w, h = h } } end
-    eq(speech_y({ at("caption", 0.3, 0.72, 0.4, 0.05) }), nil, "speech: stays at the bottom below a high caption")
-    eq(speech_y({ at("caption", 0.1, 0.7, 0.8, 0.03) }, { play_res_x = 608 }), nil, "speech: stays below a caption in a portrait video")
+    eq(speech_y({ at("text", 0.3, 0.72, 0.4, 0.05) }), nil, "speech: stays at the bottom below a high caption")
+    eq(speech_y({ at("text", 0.1, 0.7, 0.8, 0.03) }, { play_res_x = 608 }), nil, "speech: stays below a caption in a portrait video")
     local long = { start = 1, end_ = 3, text = "spoken " .. ("words "):rep(14) }
-    local _, small = speech_y({ at("caption", 0.1, 0.73, 0.8, 0.03) }, { play_res_x = 608 }, long)
+    local _, small = speech_y({ at("text", 0.1, 0.73, 0.8, 0.03) }, { play_res_x = 608 }, long)
     local sy = tonumber(small:match("pos%(304,(%d+)%)\\fs%d+}spoken"))
     check(sy and sy >= 1025, "speech: gets smaller to stay below in a portrait video: " .. tostring(sy))
-    eq(speech_y({ at("caption", 0.4, 0.9, 0.2, 0.05) }), 956, "speech: above a caption without room below")
-    eq(speech_y({ at("sign", 0.4, 0.88, 0.2, 0.08) }), 895, "speech: above a low sign and its translation")
-    eq(speech_y({ at("sign", 0, 0.88, 0.1, 0.08) }), nil, "speech: a sign in the corner isn't in the way")
-    eq(speech_y({ at("sign", 0.4, 0.88, 0.2, 0.08, "") }), nil, "speech: untranslated signs don't matter")
-    local brief = at("caption", 0.4, 0.9, 0.2, 0.05); brief.start, brief.end_ = 2.9, 5
+    eq(speech_y({ at("text", 0.4, 0.9, 0.2, 0.05) }), 966, "speech: above a caption without room below")
+    eq(speech_y({ at("text", 0.4, 0.88, 0.2, 0.08) }, { caption_position = "above" }), 884, "speech: above low text and its translation")
+    eq(speech_y({ at("text", 0, 0.88, 0.1, 0.08) }), nil, "speech: a sign in the corner isn't in the way")
+    eq(speech_y({ at("text", 0.4, 0.88, 0.2, 0.08, "") }), nil, "speech: untranslated signs don't matter")
+    local brief = at("text", 0.4, 0.9, 0.2, 0.05); brief.start, brief.end_ = 2.9, 5
     eq(speech_y({ brief }), nil, "speech: a momentary overlap doesn't move it")
-    local y, doc = speech_y({ at("caption", 0.4, 0.9, 0.2, 0.05), { start = 2, end_ = 4, text = "reply" } })
-    eq(y, 956, "speech: first of two lines")
-    eq(tonumber(doc:match("pos%(%d+,(%d+)%)}reply")), 896, "speech: simultaneous moved lines don't overlap")
-    local _, sd = speech_y({ at("sign", 0.4, 0.3, 0.2, 0.05, "one"), at("sign", 0.4, 0.36, 0.2, 0.05, "two") })
-    check(sd:find("{\\an2\\pos(960,318)}one", 1, true) and sd:find("{\\an8\\pos(960,449)}two", 1, true), "signs keep clear of each other")
-    local late = at("caption", 0.4, 0.8, 0.2, 0.05); late.start, late.end_ = 8, 9
-    _, sd = speech_y({ at("sign", 0.4, 0.3, 0.2, 0.05, "one"), at("sign", 0.4, 0.41, 0.2, 0.05, "two"), late })
-    local one, two = tonumber(sd:match("pos%(960,(%d+)%)}one")), tonumber(sd:match("pos%(960,(%d+)%)}two"))
-    check(one == 384 and two == 503, "signs: also with a later caption: " .. tostring(one) .. " " .. tostring(two))
+    local y, doc = speech_y({ at("text", 0.4, 0.9, 0.2, 0.05), { start = 2, end_ = 4, text = "reply" } })
+    eq(y, 966, "speech: first of two lines")
+    eq(tonumber(doc:match("pos%(%d+,(%d+)%)}reply")), 906, "speech: simultaneous moved lines don't overlap")
 end
-do -- translations of different signs avoid each other whatever comes later
-    local function sign(y, text, s, e) return { start = s or 0, end_ = e or 4, kind = "sign", text = text, box = { x = 0.4, y = y, w = 0.2, h = 0.05 } } end
-    local cap = sign(0.85, "cap", 8, 9); cap.kind = "caption"
-    local doc = ass.render({ sign(0.3, "one"), sign(0.42, "two\ntwo"), sign(0.2, "a\nb\nc", 1, 3), cap }, {})
-    check(doc:find("pos%(960,210%)}a\\Nb\\Nc"), "signs: keep clear of earlier signs")
+do -- captions close together, placed over their originals
+    local function cap(y, text, s, e) return { start = s or 0, end_ = e or 4, kind = "text", text = text, box = { x = 0.3, y = y, w = 0.4, h = 0.03 } } end
+    local function spots(cues)
+        local t = {}
+        for y, tags, text in ass.render(cues, {}):gmatch("\\an5\\pos%(%d+,(%d+)%)([^}]*)}([^\n]+)") do
+            t[text] = { y = tonumber(y), size = tonumber(tags:match("\\fs(%d+)")) or 54 }
+        end
+        return t
+    end
+    local function apart(t) return t.two.y - t.one.y >= (t.one.size + t.two.size) / 2 - 1 end
+    local t = spots({ cap(0.8, "one"), cap(0.84, "two") })
+    check(apart(t) and t.one.size == t.two.size and t.one.size < 54, "captions: close ones get smaller alike")
+    eq(t.one.y, 880, "captions: and stay over the originals")
+    t = spots({ cap(0.8, "one"), cap(0.81, "two", 1, 3) })
+    check(apart(t), "captions: moved apart if smaller isn't enough")
+    t = spots({ cap(0.8, "one"), cap(0.87, "two") })
+    check(t.one.size == 54 and t.two.size == 54, "captions: full size when there is room")
+    t = spots({ cap(0.8, "one", 0, 2), cap(0.8, "two", 2, 4) })
+    check(t.one.y == t.two.y and t.two.size == 54, "captions: consecutive ones don't affect each other")
 end
-for _, m in ipairs({ "speech+signs", "speech+text" }) do
+do -- above: translations keep clear of each other and of all originals, whatever comes later
+    local function text(y, s, e, t) return { start = s, end_ = e, kind = "text", text = t, box = { x = 0.4, y = y, w = 0.2, h = 0.05 } } end
+    local cues = { text(0.3, 0, 4, "one"), text(0.36, 0, 4, "two"), text(0, 1, 3, "three"), text(0.8, 8, 9, "late") }
+    local boxes = {}
+    for y, tags in ass.render(cues, { caption_position = "above" }):gmatch("\\pos%(960,(%d+)%)([^}]*)}") do
+        local h = tonumber(tags:match("\\fs(%d+)")) or 54
+        boxes[#boxes + 1] = { tonumber(y) - h / 2, tonumber(y) + h / 2 }
+    end
+    eq(#boxes, 4, "above: all shown")
+    for i = 1, 3 do for j = 1, 3 do
+        local o = cues[j].box
+        check(boxes[i][2] <= o.y * 1080 + 1 or boxes[i][1] >= (o.y + o.h) * 1080 - 1, "above: " .. i .. " is clear of original " .. j)
+        check(i == j or boxes[i][2] <= boxes[j][1] + 1 or boxes[i][1] >= boxes[j][2] - 1, "above: " .. i .. " is clear of translation " .. j)
+    end end
+end
+do
+    local m = "speech+text"
     local p = translate.build_body(ocr_cues, { tgt = "en", model = "m", mode = m, encode = utils.format_json }).messages[1].content
     check(p:find("OCR", 1, true) and p:find("speech recognition", 1, true), "prompt describes both sources: " .. m)
 end
@@ -333,14 +364,14 @@ local ob = translate.build_body(ocr_cues, { tgt = "en", model = "m", mode = "tex
 check(ob.messages[1].content:find("OCR", 1, true) and not ob.messages[1].content:find("speech recognition", 1, true), "ocr prompt")
 eq(utils.parse_json(ob.messages[2].content).cues[1].kind, ocr_cues[1].kind, "kind is sent")
 check(not body.messages[1].content:find("OCR", 1, true), "speech prompt unchanged")
-local vt, vm = translate.validate({ { id = 1, text = "SPAR", kind = "sign" }, { id = 2, text = "hi" }, { id = 3, text = "x", kind = "sign" } },
+local vt, vm = translate.validate({ { id = 1, text = "SPAR", kind = "text" }, { id = 2, text = "hi" }, { id = 3, text = "x", kind = "text" } },
     { cues = { { id = 1, text = "" }, { id = 2, text = "" } } })
 eq(vt[1], "", "empty sign accepted"); eq(table.concat(vm, ","), "2,3", "empty speech and absent sign are missing")
 
 -- modes: one stored translation, extracted from or extended
 local modes = require "modes"
 local sp = modes.source("speech", { { start = 1, end_ = 2, text = "a", speaker = 0 }, { start = 5, end_ = 6, text = "b" } }, "ko")
-local tx = modes.source("text", { { start = 1, end_ = 2, text = "sign", kind = "sign" }, { start = 3, end_ = 4, text = "cap", kind = "caption" } }, "ko")
+local tx = modes.source("text", { { start = 1, end_ = 2, text = "sign", kind = "text" }, { start = 3, end_ = 4, text = "cap", kind = "text" } }, "ko")
 local function texts(mode)
     local t = {}
     for i, c in ipairs(modes.combine(mode, { speech = sp, text = tx })) do eq(c.id, i, "combine numbers cues"); t[i] = c.key .. ":" .. c.text end
@@ -348,7 +379,6 @@ local function texts(mode)
 end
 eq(texts("speech"), "s1:a s2:b", "combine speech")
 eq(texts("text"), "t1:sign t2:cap", "combine text")
-eq(texts("speech+signs"), "s1:a t1:sign s2:b", "combine speech+signs")
 eq(texts("speech+text"), "s1:a t1:sign t2:cap s2:b", "combine speech+text")
 check(sp.cues[1].id == nil, "combine doesn't change its input")
 
@@ -370,12 +400,10 @@ local function plan(mode, o)
 end
 for _, c in ipairs({
     -- stored, requested, result
-    { "speech+text", "speech", "load" }, { "speech+text", "text", "load" }, { "speech+text", "speech+signs", "load" },
-    { "speech+signs", "speech", "load" }, { "speech", "speech", "load" }, { "text", "text", "load" },
-    { "speech+signs", "text", "speech+text translate" }, { "speech+signs", "speech+text", "speech+text translate" },
-    { "speech", "speech+signs", "speech+signs translate" }, { "speech", "text", "speech+text translate" },
-    { "speech", "speech+text", "speech+text translate" }, { "text", "speech", "speech+text translate" },
-    { "text", "speech+signs", "speech+text translate" },
+    { "speech+text", "speech", "load" }, { "speech+text", "text", "load" }, { "speech+text", "speech+text", "load" },
+    { "speech", "speech", "load" }, { "text", "text", "load" },
+    { "speech", "text", "speech+text translate" }, { "text", "speech", "speech+text translate" },
+    { "speech", "speech+text", "speech+text translate" }, { "text", "speech+text", "speech+text translate" },
 }) do eq(plan(c[2], { stored = stored(c[1]) }), c[3], "plan: have " .. c[1] .. ", want " .. c[2]) end
 eq(plan("speech", { sources = {} }), "speech transcribe translate", "plan: nothing cached")
 eq(plan("speech+text", { sources = {} }), "speech+text transcribe read translate", "plan: nothing cached, everything")
@@ -391,7 +419,7 @@ eq(plan("speech", { stored = stored("text"), usable = function(m) return m == "s
 local mixed = modes.combine("speech+text", both)
 local mb = translate.build_body(mixed, { tgt = "en", model = "m", mode = "speech+text", encode = utils.format_json })
 local mc = utils.parse_json(mb.messages[2].content).cues
-eq(mc[1].kind .. " " .. mc[2].kind .. " " .. mc[3].kind, "speech sign caption", "every cue has its kind")
+eq(mc[1].kind .. " " .. mc[2].kind .. " " .. mc[3].kind, "speech text text", "every cue has its kind")
 check(mb.messages[1].content:find("SAME kind", 1, true) and not mb.messages[1].content:find("ADJACENT", 1, true), "no moving words between kinds")
 check(body.messages[1].content:find("ADJACENT", 1, true) and not body.messages[1].content:find("SAME kind", 1, true), "speech-only prompt unchanged")
 check(not mb.messages[1].content:find("context only: return an empty", 1, true), "speech is translated")
@@ -443,19 +471,19 @@ eq(item.value, nil, "menu: a paid choice doesn't start right away")
 eq(item.hint, "paid…", "menu: paid is visible up front")
 eq(titles(item), "Upload the audio and transcribe it | Translate speech | Start", "menu: speech steps")
 eq(table.concat(find_in(item.items, "Start").value, " "), "script-message-to auto_sub_translate generate en speech", "menu: start command")
-eq(titles(find_in(m1, "Speech + signs + captions")), "Upload the audio and transcribe it | Read its signs + captions on this Mac | " ..
-    "Translate speech + signs + captions together | Start", "menu: speech+text steps")
+eq(titles(find_in(m1, "Speech + on-screen text")), "Upload the audio and transcribe it | Read its text on this Mac | " ..
+    "Translate speech + on-screen text together | Start", "menu: speech+text steps")
 local m2 = build({ stored = "text", shown = "text", current = "text", current_ready = true, can_save = true,
     plans = { mplan("speech", { stored = stored("text"), sources = { text = tx } }), mplan("text", { stored = stored("text") }) },
     regenerate = mplan("text", { stored = stored("text"), force = true }) })
-check(find_in(m2, "Saved in English: signs + captions"), "menu: says what is saved")
-eq(titles(find_in(m2, "Speech")), "Upload the audio and transcribe it | Use the saved signs + captions | " ..
-    "Translate speech + signs + captions together | Replaces the saved signs + captions translation | " ..
+check(find_in(m2, "Saved in English: on-screen text"), "menu: says what is saved")
+eq(titles(find_in(m2, "Speech")), "Upload the audio and transcribe it | Use the saved on-screen text | " ..
+    "Translate speech + on-screen text together | Replaces the saved on-screen text translation | " ..
     "Shows only speech, saves all of it | Start", "menu: combining with what's saved is spelled out")
-eq(find_in(m2, "Signs + captions").hint, "showing", "menu: marks what is showing")
-check(find_in(m2, "Signs + captions").value and find_in(m2, "Signs + captions").active, "menu: free choices load right away")
-eq(titles(find_in(m2, "Regenerate signs + captions from scratch")), "Read its signs + captions on this Mac | Translate signs + captions | " ..
-    "Replaces the saved signs + captions translation | Start", "menu: regenerate steps")
+eq(find_in(m2, "On-screen text").hint, "showing", "menu: marks what is showing")
+check(find_in(m2, "On-screen text").value and find_in(m2, "On-screen text").active, "menu: free choices load right away")
+eq(titles(find_in(m2, "Regenerate on-screen text from scratch")), "Read its text on this Mac | Translate on-screen text | " ..
+    "Replaces the saved on-screen text translation | Start", "menu: regenerate steps")
 local SAVE = "Save next to video"
 check(find_in(m2, SAVE).value[5] ~= "overwrite", "menu: plain save doesn't overwrite")
 local function saving(o)
