@@ -12,7 +12,7 @@ An mpv script that transcribes and translates whatever you're playing into style
 1. Extracts the currently selected audio track with `ffmpeg` as mono Opus.
 2. Transcribes it through OpenRouter (default: `microsoft/mai-transcribe-2.5`) with word-level timestamps and speaker labels.
 3. Builds subtitle cues locally from those word timings, giving each speaker a distinct pastel color.
-4. Sends the cues to an LLM (default: `google/gemini-4-hydrogen`) in a single streamed request for most videos, or in batches for very long ones. It only returns `{id, text}` plus a small glossary for consistent names, so timing is never rewritten by the model.
+4. Sends the cues to an LLM (default: `google/gemini-helium`) in a single streamed request for most videos, or in batches for very long ones. It only returns `{id, text}` plus a small glossary for consistent names, so timing is never rewritten by the model.
 
 The finished translation is loaded as the primary subtitle track, and the original-language transcript is added as a secondary track. A small overlay shows progress while it runs.
 
