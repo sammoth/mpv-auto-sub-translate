@@ -407,19 +407,19 @@ eq(item.value, nil, "menu: a paid choice doesn't start right away")
 eq(item.hint, "paid…", "menu: paid is visible up front")
 eq(titles(item), "Upload the audio and transcribe it | Translate speech | Start", "menu: speech steps")
 eq(table.concat(find_in(item.items, "Start").value, " "), "script-message-to auto_sub_translate generate en speech", "menu: start command")
-eq(titles(find_in(m1, "Speech + on-screen text")), "Upload the audio and transcribe it | Read its text on this Mac | " ..
-    "Translate speech + on-screen text together | Start", "menu: speech+text steps")
+eq(titles(find_in(m1, "Speech + signs + captions")), "Upload the audio and transcribe it | Read its signs + captions on this Mac | " ..
+    "Translate speech + signs + captions together | Start", "menu: speech+text steps")
 local m2 = build({ stored = "text", shown = "text", current = "text", current_ready = true, can_save = true,
     plans = { mplan("speech", { stored = stored("text"), sources = { text = tx } }), mplan("text", { stored = stored("text") }) },
     regenerate = mplan("text", { stored = stored("text"), force = true }) })
-check(find_in(m2, "Saved in English: on-screen text"), "menu: says what is saved")
-eq(titles(find_in(m2, "Speech")), "Upload the audio and transcribe it | Use the saved on-screen text | " ..
-    "Translate speech + on-screen text together | Replaces the saved on-screen text translation | " ..
+check(find_in(m2, "Saved in English: signs + captions"), "menu: says what is saved")
+eq(titles(find_in(m2, "Speech")), "Upload the audio and transcribe it | Use the saved signs + captions | " ..
+    "Translate speech + signs + captions together | Replaces the saved signs + captions translation | " ..
     "Shows only speech, saves all of it | Start", "menu: combining with what's saved is spelled out")
-eq(find_in(m2, "On-screen text").hint, "showing", "menu: marks what is showing")
-check(find_in(m2, "On-screen text").value and find_in(m2, "On-screen text").active, "menu: free choices load right away")
-eq(titles(find_in(m2, "Regenerate on-screen text from scratch")), "Read its text on this Mac | Translate on-screen text | " ..
-    "Replaces the saved on-screen text translation | Start", "menu: regenerate steps")
+eq(find_in(m2, "Signs + captions").hint, "showing", "menu: marks what is showing")
+check(find_in(m2, "Signs + captions").value and find_in(m2, "Signs + captions").active, "menu: free choices load right away")
+eq(titles(find_in(m2, "Regenerate signs + captions from scratch")), "Read its signs + captions on this Mac | Translate signs + captions | " ..
+    "Replaces the saved signs + captions translation | Start", "menu: regenerate steps")
 local SAVE = "Save next to video"
 check(find_in(m2, SAVE).value[5] ~= "overwrite", "menu: plain save doesn't overwrite")
 local function saving(o)

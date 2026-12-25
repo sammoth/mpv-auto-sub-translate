@@ -6,8 +6,8 @@ local hash = require "hash"
 local M = {}
 
 M.LIST = { "speech", "text", "speech+signs", "speech+text" } -- fewest kinds of lines first
-M.NAMES = { speech = "speech", text = "on-screen text", ["speech+signs"] = "speech + signs",
-    ["speech+text"] = "speech + on-screen text" }
+M.NAMES = { speech = "speech", text = "signs + captions", ["speech+signs"] = "speech + signs",
+    ["speech+text"] = "speech + signs + captions" }
 M.CONTENTS = {
     ["speech"] = { speech = true },
     ["text"] = { sign = true, caption = true },

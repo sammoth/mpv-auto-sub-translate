@@ -376,7 +376,7 @@ local function load_sub(file, flag, title, lang)
 end
 
 local function sub_title(lang, transcript, mode)
-    local what = ({ text = "on-screen text ", ["speech+signs"] = "speech + signs ", ["speech+text"] = "speech + text " })[mode] or ""
+    local what = mode == "speech" and "" or modes.NAMES[mode] .. " "
     return string.format("%s %s%s(auto)", lang and langcodes.name(lang) or "Original", what,
         transcript and (mode == "text" and "original " or "transcript ") or "")
 end
@@ -548,7 +548,7 @@ local function start(force, lang, mode_arg)
         local cues = modes.combine(work, result)
         if #cues == 0 then
             return job:fail(paths.text and "ocr" or "transcribe",
-                work == "text" and "no on-screen text found" or "no speech or on-screen text found")
+                work == "text" and "no signs or captions found" or "no speech, signs or captions found")
         end
         local src = (result.speech or result.text).lang
         job.header = string.format("%s → %s · %s", src or "?", target, modes.NAMES[work])

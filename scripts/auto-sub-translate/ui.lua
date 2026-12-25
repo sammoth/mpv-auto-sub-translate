@@ -4,7 +4,10 @@ local mp = require "mp"
 
 local M = {}
 
+-- Virtual canvas: always 720 high, and as wide as the window's aspect ratio makes it
+-- (see update_canvas), so positions and glyphs scale alike in portrait windows too.
 local RES_X, RES_Y = 1280, 720
+local MARGIN = 14
 local SPIN = { "◐", "◓", "◑", "◒" }
 
 -- colours given as RGB, converted to ASS BGR
@@ -27,6 +30,35 @@ local function text_width(s)
         else w = w + 0.61 end
     end
     return w
+end
+
+-- Shorten a string to max font-size units, ending in "…". Override tags are kept.
+local function truncate(s, max)
+    if text_width(s) <= max then return s end
+    local out, w, i = {}, 0, 1
+    while i <= #s do
+        local tag = s:match("^{[^}]*}", i)
+        local ch = tag or s:match("^\\[{}]", i) or s:match("^[%z\1-\127\194-\244][\128-\191]*", i) or s:sub(i, i)
+        if not tag then
+            w = w + text_width((ch:gsub("^\\", "")))
+            if w > max - 0.61 then break end
+        end
+        out[#out + 1] = ch
+        i = i + #ch
+    end
+    return (table.concat(out):gsub("%s+$", "")) .. "…"
+end
+
+-- Break plain text into at most max_lines lines of max font-size units.
+local function wrap(s, max, max_lines)
+    local lines, cur = {}, ""
+    for word in tostring(s or ""):gmatch("%S+") do
+        local joined = cur == "" and word or (cur .. " " .. word)
+        if cur == "" or #lines + 1 >= max_lines or text_width(joined) <= max then cur = joined
+        else lines[#lines + 1] = cur; cur = word end
+    end
+    lines[#lines + 1] = cur
+    return lines
 end
 
 local state = {
@@ -62,25 +94,49 @@ local function bar(frac, width)
 end
 
 local LABEL_COL, DETAIL_COL = 1.3, 7.2 -- column offsets in units of font size
+local PAD = 0.7                        -- panel padding, likewise
+local STACK_BELOW = 40                 -- canvases narrower than this put details below the labels
+local STACKED_MIN_SCALE = 0.7          -- how far the font may then shrink before text is cut off
 
-local function layout(rows)
-    local fs = state.opts.progress_font_size
-    local pad = math.floor(fs * 0.7)
-    local need = 20 -- minimum width in font-size units
-    for _, r in ipairs(rows) do
-        local right = r.right and r.right ~= "" and (text_width(r.right) + 1.2) or 0
-        local left
-        if r.kind == "stage" then left = DETAIL_COL + text_width(r.detail)
-        else left = text_width(r.left) * (r.kind == "sub" and 0.85 or 1) end
-        need = math.max(need, left + right)
+-- Match the canvas to the window. Returns true if it is narrow enough for the stacked layout.
+local function update_canvas()
+    local w, h = mp.get_osd_size()
+    if w and h and w > 0 and h > 0 then RES_X = math.max(1, math.floor(RES_Y * w / h + 0.5)) end
+    return RES_X < STACK_BELOW * state.opts.progress_font_size
+end
+
+-- Space a row takes besides its main text, in font-size units.
+local function row_extra(r)
+    local right = r.right and r.right ~= "" and (text_width(r.right) + 1.2) or 0
+    if r.kind == "stage" then return DETAIL_COL + right end
+    if r.kind == "detail" then return LABEL_COL end
+    return right
+end
+
+local function row_need(r, stacked)
+    if r.kind == "sub" then
+        -- in a narrow window a long title is cut off rather than shrinking everything else
+        return stacked and 0 or text_width(r.left) * 0.85
     end
-    local w = math.min(math.floor(need * fs + 2 * pad), RES_X - 28)
-    return fs, pad, w, math.floor(fs * 1.35)
+    return row_extra(r) + text_width(r.detail or r.left)
+end
+
+-- Widest panel content (font-size units) that can be shown on this canvas.
+local function max_inner(stacked)
+    local fs = state.opts.progress_font_size * (stacked and STACKED_MIN_SCALE or 1)
+    return (RES_X - 2 * MARGIN) / fs - 2 * PAD
+end
+
+local function layout(need, stacked)
+    local inner = math.max(1, math.min(need, max_inner(stacked)))
+    local fs = math.min(state.opts.progress_font_size, (RES_X - 2 * MARGIN) / (inner + 2 * PAD))
+    fs = math.max(1, math.floor(fs * 10) / 10)
+    return fs, math.floor(fs * PAD), math.floor((inner + 2 * PAD) * fs), math.floor(fs * 1.35), inner
 end
 
 local function origin(w, h)
     local pos = state.opts.progress_position
-    local m = 14
+    local m = MARGIN
     if pos == "bottom-left" then return m, RES_Y - h - 70 end
     if pos == "bottom-right" then return RES_X - w - m, RES_Y - h - 70 end
     -- progress_top_padding is in window pixels; convert to our virtual canvas
@@ -94,7 +150,7 @@ local function origin(w, h)
     return m, top
 end
 
-local function stage_row(st, now, spin)
+local function stage_row(st, now, spin, bar_width)
     local icon, color = "·", C.dim
     if st.state == "running" then icon, color = spin, C.run
     elseif st.state == "done" or st.state == "cached" then icon, color = "✓", C.ok
@@ -104,7 +160,7 @@ local function stage_row(st, now, spin)
     local detail = ""
     if st.state == "running" then
         if st.total and st.total > 0 and st.done then
-            detail = bar(st.done / st.total, 10) .. "{\\1c&H" .. C.text .. "&}  "
+            detail = bar(st.done / st.total, bar_width) .. "{\\1c&H" .. C.text .. "&}  "
             if st.unit == "%" then
                 detail = detail .. string.format("%d%%", math.floor(100 * st.done / st.total))
             elseif st.unit == "s" then
@@ -143,7 +199,13 @@ local function render()
         return
     end
 
+    local stacked = update_canvas()
     local rows = {}
+    local function add_foot(text, color)
+        for _, line in ipairs(wrap(text, max_inner(stacked), 4)) do
+            rows[#rows + 1] = { kind = "foot", left = line, color = color }
+        end
+    end
     if show_job then
         local spin = SPIN[math.floor(now * 6) % #SPIN + 1]
         local head = "AutoSub"
@@ -152,8 +214,10 @@ local function render()
         rows[#rows + 1] = { kind = "head", left = head, right = fmt_time(job:elapsed()) }
         if job.subtitle then rows[#rows + 1] = { kind = "sub", left = job.subtitle } end
         for _, st in ipairs(job.stages) do
-            local icon, color, label, detail, t = stage_row(st, now, spin)
-            rows[#rows + 1] = { kind = "stage", icon = icon, color = color, label = label, detail = detail, right = t }
+            local icon, color, label, detail, t = stage_row(st, now, spin, stacked and 6 or 10)
+            rows[#rows + 1] = { kind = "stage", icon = icon, color = color, label = label,
+                detail = stacked and "" or detail, right = t }
+            if stacked and text_width(detail) > 0 then rows[#rows + 1] = { kind = "detail", detail = detail } end
         end
         if job.state ~= "running" then
             local color = job.state == "done" and C.ok or (job.state == "failed" and C.err or C.warn)
@@ -161,20 +225,22 @@ local function render()
             if job.state == "done" and job.cost > 0 then
                 text = text .. (job.cost < 0.005 and " · <$0.01" or string.format(" · $%.2f", job.cost))
             end
-            rows[#rows + 1] = { kind = "foot", left = text, color = color }
+            add_foot(text, color)
         end
     end
     if state.flash then
-        rows[#rows + 1] = { kind = "foot", left = state.flash.text, color = state.flash.color }
+        add_foot(state.flash.text, state.flash.color)
     end
 
-    local fs, pad, w, lh = layout(rows)
+    local need = stacked and 16 or 20 -- minimum width in font-size units
+    for _, r in ipairs(rows) do need = math.max(need, row_need(r, stacked)) end
     -- never shrink while the same job is shown, so the panel doesn't jitter
-    if show_job and state.wjob == job then w = math.max(w, state.wmax) end
-    state.wjob, state.wmax = show_job and job or nil, w
+    if show_job and state.wjob == job and state.wstacked == stacked then need = math.max(need, state.wmax) end
+    state.wjob, state.wmax, state.wstacked = show_job and job or nil, need, stacked
+    local fs, pad, w, lh, inner = layout(need, stacked)
     local h = pad * 2 + lh * #rows
     local x0, y0 = origin(w, h)
-    local base = string.format("\\bord0\\shad0\\fn%s\\fs%d", o.progress_font, fs)
+    local base = string.format("\\bord0\\shad0\\fn%s\\fs%.1f\\q2", o.progress_font, fs)
     local ev = {}
     ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H000000&\\1a&H40&\\p1}m 0 0 l %d 0 %d %d 0 %d{\\p0}",
         x0, y0, w, w, h, h)
@@ -184,22 +250,29 @@ local function render()
     local xr = x0 + w - pad
     for i, r in ipairs(rows) do
         local y = y0 + pad + (i - 1) * lh
+        local avail = inner - row_extra(r) + 0.01
         if r.kind == "head" then
-            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\b1\\1c&H%s&}%s", col_icon, y, base, C.head, esc(r.left))
+            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\b1\\1c&H%s&}%s", col_icon, y, base, C.head,
+                truncate(esc(r.left), avail))
             ev[#ev + 1] = string.format("{\\an9\\pos(%d,%d)%s\\1c&H%s&}%s", xr, y, base, C.dim, r.right)
         elseif r.kind == "sub" then
-            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\1c&H%s&\\fs%d}%s", col_icon, y + 2, base, C.dim,
-                math.floor(fs * 0.85), esc(r.left))
+            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\1c&H%s&\\fs%.1f}%s", col_icon, y + 2, base, C.dim,
+                fs * 0.85, truncate(esc(r.left), avail / 0.85))
         elseif r.kind == "stage" then
             ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\1c&H%s&}%s", col_icon, y, base, r.color, r.icon)
             ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\1c&H%s&}%s", col_label, y, base,
                 r.color == C.dim and C.dim or C.text, esc(r.label))
-            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\q2}%s", col_detail, y, base, r.detail)
+            if r.detail ~= "" then
+                ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s}%s", col_detail, y, base, truncate(r.detail, avail))
+            end
             if r.right ~= "" then
                 ev[#ev + 1] = string.format("{\\an9\\pos(%d,%d)%s\\1c&H%s&}%s", xr, y, base, C.dim, r.right)
             end
+        elseif r.kind == "detail" then
+            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s}%s", col_label, y, base, truncate(r.detail, avail))
         else
-            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\1c&H%s&\\q2}%s", col_icon, y, base, r.color, esc(r.left))
+            ev[#ev + 1] = string.format("{\\an7\\pos(%d,%d)%s\\1c&H%s&}%s", col_icon, y, base, r.color,
+                truncate(esc(r.left), avail))
         end
     end
     state.overlay.res_x, state.overlay.res_y = RES_X, RES_Y
