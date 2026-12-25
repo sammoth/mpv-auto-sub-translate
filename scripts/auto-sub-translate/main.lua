@@ -64,7 +64,7 @@ local opts = {
     ocr_size = 720,          -- short side of the picture given to the OCR, in pixels
     ocr_processes = 4,
     ocr_helper_path = "",    -- "" = build it with swiftc on first use
-    ocr_caption_position = "above", -- above | cover
+    ocr_caption_position = "cover", -- cover | above
     ocr_hide_repeats = true, -- with speech: leave out on-screen text that only repeats it
     progress_ui = "overlay",
     progress_position = "top-left",
@@ -143,6 +143,38 @@ local function video_aspect()
     return aspect
 end
 
+-- Real character widths, measured by letting mpv lay out (but not show) some text.
+local measure_overlay
+local advances = {} -- style -> { char -> width in units of the font size, or false }
+local function advance_fn(s)
+    local style = string.format("{\\an7\\pos(0,0)\\q2\\bord0\\shad0\\blur0\\fsp0\\fn%s\\fs100\\b%d\\i%d}",
+        s.font, s.bold and 1 or 0, s.italic and 1 or 0)
+    advances[style] = advances[style] or {}
+    local known = advances[style]
+    local function width(text)
+        measure_overlay.data = style .. text
+        local r = measure_overlay:update()
+        return r and r.x0 and r.x1 and r.x1 > r.x0 and r.x1 - r.x0
+    end
+    return function(ch)
+        if known[ch] == nil then
+            known[ch] = false
+            if not ch:find("[%c{}\\]") then
+                if not measure_overlay then
+                    measure_overlay = mp.create_osd_overlay("ass-events")
+                    measure_overlay.hidden, measure_overlay.compute_bounds = true, true
+                    measure_overlay.res_x, measure_overlay.res_y = 8000, 1080
+                end
+                -- the difference leaves out the space around the outermost characters
+                local a, b = width("x" .. ch:rep(5) .. "x"), width("x" .. ch:rep(25) .. "x")
+                measure_overlay:remove()
+                if a and b and b >= a then known[ch] = (b - a) / 20 / 100 end
+            end
+        end
+        return known[ch] or nil
+    end
+end
+
 --- Subtitle style matching the user's mpv text-subtitle settings, with ass_* overrides.
 local function ass_opts(lang, title, aspect)
     local k = MPV_TO_ASS
@@ -172,6 +204,7 @@ local function ass_opts(lang, title, aspect)
     if opts.ass_font_size > 0 then s.font_size = opts.ass_font_size * k end
     if opts.ass_outline >= 0 then s.outline = opts.ass_outline * k end
     if opts.ass_bold == "yes" then s.bold = true elseif opts.ass_bold == "no" then s.bold = false end
+    s.advance = advance_fn(s)
     return s
 end
 

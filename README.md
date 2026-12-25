@@ -99,11 +99,11 @@ Pick a default with `mode=` or pass one to a command:
 - **speech** (default): Transcribe and translate the audio track.
 - **text** (*Signs + captions* in the menu): Read and translate all on-screen text: signs, titles and burned-in captions. Audio isn't touched or uploaded.
 - **speech+signs** (*Speech + signs*): Audio plus signs, skipping bottom-center captions that usually just repeat what's being said.
-- **speech+text** (*Speech + signs + captions*): Speech plus all on-screen text, minus captions that only repeat what's being said. Speech moves above a caption when both appear at the same time.
+- **speech+text** (*Speech + signs + captions*): Speech plus all on-screen text, minus captions that only repeat what's being said. Speech is moved out of the way of captions and signs.
 
 The Swift helper (`scripts/auto-sub-translate/helper/vision-ocr.swift`) compiles on first use. The very first run takes an extra minute or so while macOS prepares its recognition models; after that, an 11-minute 1080p video took around 50 seconds on an M4 Max.
 
-Text that stays steady near the bottom center is treated as a caption and placed above the original (or over it with `ocr_caption_position=cover`). Other text is treated as a sign and placed next to it. Brief flashes, tiny text, and persistent logos are filtered out, and the translator skips noise, names, and text already in your target language.
+Text that stays steady near the bottom center is treated as a caption, and its translation covers the original (or goes above it with `ocr_caption_position=above`). Other text is treated as a sign and its translation is placed next to it. Speech stays at the bottom unless a translated caption or sign is in the way; then it goes below that if there's room, and above it if not. Brief flashes, tiny text, and persistent logos are filtered out, and the translator skips noise, names, and text already in your target language.
 
 In the modes with speech, the translator marks on-screen text that just writes out what's being said, and those lines are left out, so only captions that add something (comments, jokes, explanations) are shown. They're still translated and saved: `text` mode shows them all, and `ocr_hide_repeats=no` brings them back without another API call. Translations saved before this feature have no marks; use **regenerate** to get them.
 

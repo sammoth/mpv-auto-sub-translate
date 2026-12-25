@@ -271,7 +271,7 @@ eq(no_footer, nil, "ocr: incomplete output has no footer")
 
 -- placement of on-screen text translations
 local box = { x = 0.4, y = 0.85, w = 0.2, h = 0.05 }
-local od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "caption", box = box } }, {})
+local od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "caption", box = box } }, { caption_position = "above" })
 check(od:find(",Default,,0,0,0,,{\\an2\\pos(960,912)}hello", 1, true), "caption goes above the original")
 od = ass.render({ { start = 0, end_ = 1, text = "hello", kind = "caption", box = box } }, { caption_position = "cover" })
 check(od:find("\\p1}m 748 908 l 1172 908 1172 982 748 982{\\p0}", 1, true) and od:find("{\\an5\\pos(960,945)}hello", 1, true), "caption covers the original")
@@ -284,9 +284,45 @@ od = ass.render({ { start = 0, end_ = 1, text = "", kind = "sign", box = box } }
 check(not od:find("Dialogue:", 1, true), "text the translator left out isn't shown")
 
 od = ass.render({ { start = 0, end_ = 2, text = "spoken" }, { start = 1, end_ = 3, text = "hello", kind = "caption", box = box },
-    { start = 4, end_ = 5, text = "later" } }, {})
-check(od:find("{\\an2\\pos(960,852)}spoken", 1, true), "speech goes above a caption shown at the same time")
+    { start = 4, end_ = 5, text = "later" } }, { caption_position = "above" })
+check(od:find("{\\an2\\pos(960,1032)}spoken", 1, true), "speech goes below a caption if it fits")
 check(od:find(",,later", 1, true), "other speech stays at the bottom")
+do -- where speech goes: { y (nil = the normal place), whole document }
+    local function speech_y(others, o, speech)
+        local cues = { speech or { start = 1, end_ = 3, text = "spoken" } }
+        for _, c in ipairs(others) do c.start, c.end_ = c.start or 0, c.end_ or 4; table.insert(cues, c.start < 1 and 1 or #cues + 1, c) end
+        local doc = ass.render(cues, o or {})
+        return tonumber(doc:match("\\an2\\pos%(%d+,(%d+)%)}spoken")), doc
+    end
+    local function at(kind, x, y, w, h, text) return { kind = kind, text = text or "hello", box = { x = x, y = y, w = w, h = h } } end
+    eq(speech_y({ at("caption", 0.3, 0.72, 0.4, 0.05) }), nil, "speech: stays at the bottom below a high caption")
+    eq(speech_y({ at("caption", 0.1, 0.7, 0.8, 0.03) }, { play_res_x = 608 }), nil, "speech: stays below a caption in a portrait video")
+    local long = { start = 1, end_ = 3, text = "spoken " .. ("words "):rep(14) }
+    local _, small = speech_y({ at("caption", 0.1, 0.73, 0.8, 0.03) }, { play_res_x = 608 }, long)
+    local sy = tonumber(small:match("pos%(304,(%d+)%)\\fs%d+}spoken"))
+    check(sy and sy >= 1025, "speech: gets smaller to stay below in a portrait video: " .. tostring(sy))
+    eq(speech_y({ at("caption", 0.4, 0.9, 0.2, 0.05) }), 956, "speech: above a caption without room below")
+    eq(speech_y({ at("sign", 0.4, 0.88, 0.2, 0.08) }), 895, "speech: above a low sign and its translation")
+    eq(speech_y({ at("sign", 0, 0.88, 0.1, 0.08) }), nil, "speech: a sign in the corner isn't in the way")
+    eq(speech_y({ at("sign", 0.4, 0.88, 0.2, 0.08, "") }), nil, "speech: untranslated signs don't matter")
+    local brief = at("caption", 0.4, 0.9, 0.2, 0.05); brief.start, brief.end_ = 2.9, 5
+    eq(speech_y({ brief }), nil, "speech: a momentary overlap doesn't move it")
+    local y, doc = speech_y({ at("caption", 0.4, 0.9, 0.2, 0.05), { start = 2, end_ = 4, text = "reply" } })
+    eq(y, 956, "speech: first of two lines")
+    eq(tonumber(doc:match("pos%(%d+,(%d+)%)}reply")), 896, "speech: simultaneous moved lines don't overlap")
+    local _, sd = speech_y({ at("sign", 0.4, 0.3, 0.2, 0.05, "one"), at("sign", 0.4, 0.36, 0.2, 0.05, "two") })
+    check(sd:find("{\\an2\\pos(960,318)}one", 1, true) and sd:find("{\\an8\\pos(960,449)}two", 1, true), "signs keep clear of each other")
+    local late = at("caption", 0.4, 0.8, 0.2, 0.05); late.start, late.end_ = 8, 9
+    _, sd = speech_y({ at("sign", 0.4, 0.3, 0.2, 0.05, "one"), at("sign", 0.4, 0.41, 0.2, 0.05, "two"), late })
+    local one, two = tonumber(sd:match("pos%(960,(%d+)%)}one")), tonumber(sd:match("pos%(960,(%d+)%)}two"))
+    check(one == 384 and two == 503, "signs: also with a later caption: " .. tostring(one) .. " " .. tostring(two))
+end
+do -- translations of different signs avoid each other whatever comes later
+    local function sign(y, text, s, e) return { start = s or 0, end_ = e or 4, kind = "sign", text = text, box = { x = 0.4, y = y, w = 0.2, h = 0.05 } } end
+    local cap = sign(0.85, "cap", 8, 9); cap.kind = "caption"
+    local doc = ass.render({ sign(0.3, "one"), sign(0.42, "two\ntwo"), sign(0.2, "a\nb\nc", 1, 3), cap }, {})
+    check(doc:find("pos%(960,210%)}a\\Nb\\Nc"), "signs: keep clear of earlier signs")
+end
 for _, m in ipairs({ "speech+signs", "speech+text" }) do
     local p = translate.build_body(ocr_cues, { tgt = "en", model = "m", mode = m, encode = utils.format_json }).messages[1].content
     check(p:find("OCR", 1, true) and p:find("speech recognition", 1, true), "prompt describes both sources: " .. m)
