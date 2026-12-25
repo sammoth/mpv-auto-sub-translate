@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **Privacy:** In modes that include speech (the default), this script extracts the entire selected audio track (including local files) and uploads it to [OpenRouter](https://openrouter.ai) and its upstream model providers. On-screen text is read locally on macOS; no video frames are uploaded, only the recognized text is sent for translation. Don't use this on sensitive or private media, and check your OpenRouter retention settings first.
 
-![The uosc menu showing subtitle modes and the steps a job will run before starting](screenshot.jpeg)
+![The uosc menu showing subtitle modes and the steps a job will run before starting](screenshot.png)
 
 An mpv script that transcribes and translates whatever you're playing into styled `.ass` subtitles, using OpenRouter for transcription and translation. On macOS it can also read burned-in captions, titles, and signs directly from the video.
 
